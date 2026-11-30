@@ -19,7 +19,7 @@ import { getClassTeacherCoverage, countIncompleteStudents } from "../../../modul
 import TodoWidget from "./TodoWidget";
 import {
   ResultIcon, StaffIcon, AttendanceIcon, StudentIcon, DisciplineIcon, AnalysisIcon,
-  SubstitutionIcon, CalendarIcon, ExamIcon, MentoringIcon, SkillsIcon, LibraryIcon, TrendUpIcon,
+  SubstitutionIcon, CalendarIcon, ExamIcon, MentoringIcon, SkillsIcon, LibraryIcon,
 } from "../../components/NavIcons";
 import AttendanceTrendChart from "../../components/AttendanceTrendChart";
 import AttendanceStageTrendChart from "../../components/AttendanceStageTrendChart";
@@ -241,20 +241,30 @@ export default async function DashboardPage() {
 
   return (
     <div className="space-y-6">
-      <section className="relative overflow-hidden rounded-card p-6 text-white shadow-float sm:p-8" style={{ background: "linear-gradient(120deg, var(--brand-from, var(--brand)), var(--brand-via, var(--brand)) 55%, var(--brand-to, var(--brand)))" }}>
-        <div aria-hidden className="pointer-events-none absolute -right-16 -top-16 h-56 w-56 rounded-full bg-white/10 blur-2xl" />
-        <div aria-hidden className="pointer-events-none absolute -bottom-20 left-1/4 h-56 w-56 rounded-full bg-black/10 blur-2xl" />
-        <div className="relative flex flex-wrap items-end justify-between gap-4">
+      <section className="rounded-card border border-[var(--border-subtle)] bg-[var(--surface)] p-6 shadow-card sm:p-7">
+        <div className="flex flex-wrap items-center justify-between gap-4">
           <div className="min-w-[14rem]">
-            <div className="text-xs font-medium uppercase tracking-[0.08em] text-white/70">{t("institution")}</div>
-            <h1 className="mt-1 text-2xl font-semibold sm:text-3xl">{institution?.appName || institution?.name}</h1>
-            <p className="mt-2 text-sm text-white/85">
-              {greeting}{firstName ? `, ${firstName}` : ""}{roleNames.length > 0 ? ` · ${roleNames.join(", ")}` : ""}
+            <h1 className="text-2xl font-bold text-[var(--heading)] sm:text-3xl">
+              {firstName ? `Welcome, ${firstName}` : `Welcome to ${institution?.appName || institution?.name}`}
+            </h1>
+            <p className="mt-1 text-sm text-zinc-600">
+              {institution?.appName || institution?.name}{roleNames.length > 0 ? ` · ${roleNames.join(", ")}` : ""} · {formatDateIST(today, { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
             </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <span className="rounded-full bg-[color-mix(in_srgb,var(--brand)_12%,white)] px-3 py-1 text-xs font-semibold text-[var(--brand)]">{stats.students} students</span>
+              <span className="rounded-full bg-[color-mix(in_srgb,var(--brand)_12%,white)] px-3 py-1 text-xs font-semibold text-[var(--brand)]">{stats.teachers} teachers</span>
+              {canSeeChecklist && checklist.length > 0 ? (
+                <span className="rounded-full bg-[color-mix(in_srgb,var(--brand)_12%,white)] px-3 py-1 text-xs font-semibold text-[var(--brand)]">
+                  {checklist.filter((i) => i.done).length}/{checklist.length} setup steps done
+                </span>
+              ) : null}
+            </div>
           </div>
-          <span className="rounded-full bg-white/15 px-3 py-1 text-xs font-medium">
-            {formatDateIST(today, { weekday: "long", day: "numeric", month: "long", year: "numeric" })}
-          </span>
+          {hasResultAnalysisAccess ? (
+            <Link href="/analytics" className="rounded-xl border border-[var(--border-subtle)] bg-[var(--surface)] px-5 py-3 text-sm font-semibold text-[var(--brand)] shadow-card transition-all hover:-translate-y-0.5 hover:shadow-raised">
+              Result Analysis &rarr;
+            </Link>
+          ) : null}
         </div>
       </section>
 
@@ -287,52 +297,31 @@ export default async function DashboardPage() {
         );
       })() : null}
 
-      <section aria-label="Institution at a glance" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
-        {statCards.map((s, i) => (
-          <StatTile key={s.label} label={s.label} value={s.value} icon={s.icon} color={decorColor(i)} />
-        ))}
-      </section>
-
-      {hasResultAnalysisAccess ? (
-        <Link
-          href="/analytics"
-          className="group relative flex items-center gap-4 overflow-hidden rounded-card bg-[var(--brand)] p-5 text-white shadow-float transition-transform hover:scale-[1.01]"
-        >
-          <div className="pointer-events-none absolute -right-10 -top-10 h-40 w-40 rounded-full bg-white/10 blur-2xl" />
-          <span className="relative flex h-12 w-12 shrink-0 items-center justify-center rounded-2xl bg-white/15 text-white">
-            <TrendUpIcon className="h-6 w-6" />
-          </span>
-          <div className="relative min-w-0 flex-1">
-            <div className="text-base font-semibold">Result Analysis</div>
-            <div className="text-sm text-white/80">Exam pass rates, subject and class performance, live results</div>
-          </div>
-          <span className="relative text-2xl transition-transform group-hover:translate-x-1">&rarr;</span>
-        </Link>
-      ) : null}
-
       {quickButtons.length > 0 ? (
-        // Grid, not a horizontally-scrolling row (§ follow-up: "arrange them
-        // in 3-4 rows") — every button visible at once.
-        <div className="grid grid-cols-3 gap-2 sm:grid-cols-4 md:grid-cols-5 lg:grid-cols-6">
+        <section aria-label="Shortcuts" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           {quickButtons.map((b, i) => {
-            // §Palette-matching: the theme's own colour family, not a rainbow.
             const c = decorColor(i);
             return (
               <Link
                 key={b.label}
                 href={b.href}
-                className="flex flex-col items-center gap-1.5 rounded-2xl border px-3 py-3 text-center shadow-card transition-all hover:-translate-y-0.5 hover:shadow-raised"
-                style={{ borderColor: tint(c, 0.3), background: `linear-gradient(180deg, ${tint(c, 0.12)}, var(--surface))` }}
+                className="flex flex-col items-center justify-center gap-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--surface)] px-3 py-6 text-center shadow-card transition-all hover:-translate-y-0.5 hover:shadow-raised"
               >
-                <span className="flex h-9 w-9 items-center justify-center rounded-xl text-white" style={{ backgroundColor: c }}>
+                <span className="flex h-11 w-11 items-center justify-center rounded-xl" style={{ backgroundColor: tint(c, 0.16), color: c }}>
                   {b.icon}
                 </span>
-                <span className="text-xs font-medium text-zinc-700">{b.label}</span>
+                <span className="text-sm font-medium text-[var(--foreground)]">{b.label}</span>
               </Link>
             );
           })}
-        </div>
+        </section>
       ) : null}
+
+      <section aria-label="Institution at a glance" className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-5">
+        {statCards.map((s, i) => (
+          <StatTile key={s.label} label={s.label} value={s.value} icon={s.icon} color={decorColor(i)} />
+        ))}
+      </section>
 
       {canSeeChecklist ? <OnboardingChecklist items={checklist} /> : null}
 
