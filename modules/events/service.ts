@@ -856,6 +856,9 @@ async function computeItemResultsIn(s: DbClient, institutionId: string, itemId: 
     { a: num(m.grade_a_min), b: num(m.grade_b_min), c: num(m.grade_c_min) },
     { first: num(m.points_first), second: num(m.points_second), third: num(m.points_third), a: num(m.points_grade_a), b: num(m.points_grade_b), c: num(m.points_grade_c) }
   );
+  // Results typed in or bulk-imported (no judge marks behind them) are kept:
+  // recomputing only replaces results when judges' marks exist.
+  if (!ranked.length) return;
   await s.query("delete from activity_results where item_id = $1", [itemId]);
   if (ranked.length) {
     await s.query(
@@ -870,6 +873,98 @@ async function computeItemResultsIn(s: DbClient, institutionId: string, itemId: 
 
 export async function computeItemResults(institutionId: string, authUserId: string, itemId: string) {
   return scopedRun({ institutionId, authUserId }, (s) => computeItemResultsIn(s, institutionId, itemId));
+}
+
+// ───────────────────────────────────────────── Bulk-imported results ──
+
+export interface ImportedResultInput {
+  itemId: string;
+  /** One student (individual item) or the team's members (group item). */
+  studentIds: string[];
+  teamName?: string | null;
+  position: number | null;
+  grade: "A" | "B" | "C" | null;
+  scorePct: number | null;
+}
+
+/**
+ * Records a result that was decided outside the app (bulk import of past or
+ * paper-judged events). Finds the student's / team's entry in the item — or
+ * creates it, without the enrolment-time eligibility checks, because the
+ * event has already happened — and stores position, grade and points. Points
+ * follow the item's scheme (place points + grade points); a missing grade is
+ * taken from the score and the event's cut-offs. Refused once the event is
+ * published (results are frozen). Publishing the event afterwards pushes the
+ * results to the portals and each student's portfolio.
+ */
+export async function recordImportedResult(
+  institutionId: string, userId: string | null, input: ImportedResultInput, s: DbClient
+): Promise<{ entryId: string }> {
+  const studentIds = [...new Set(input.studentIds.filter(Boolean))];
+  if (studentIds.length < 1) throw new EventsError("Pick at least one student.");
+  const { rows: meta } = await s.query<{
+    status: EventStatus; participation: string; event_id: string; academic_year_id: string;
+    points_first: number; points_second: number; points_third: number;
+    points_grade_a: number; points_grade_b: number; points_grade_c: number;
+    grade_a_min: number; grade_b_min: number; grade_c_min: number;
+  }>(
+    `select e.status, i.participation, i.event_id, e.academic_year_id,
+            i.points_first, i.points_second, i.points_third, i.points_grade_a, i.points_grade_b, i.points_grade_c,
+            e.grade_a_min, e.grade_b_min, e.grade_c_min
+       from activity_items i join activity_events e on e.id = i.event_id where i.id = $1`,
+    [input.itemId]
+  );
+  const m = meta[0];
+  if (!m) throw new EventsError("Item not found.");
+  if (m.status === "published") throw new EventsError("Results are published — they can no longer change.");
+  if (m.participation === "individual" && studentIds.length !== 1) throw new EventsError("An individual item takes one student.");
+
+  const { rows: found } = await s.query<{ id: string }>(
+    `select en.id from activity_entries en
+       join activity_entry_members mm on mm.entry_id = en.id
+      where en.item_id = $1 and en.status <> 'withdrawn' and mm.student_id = $2 limit 1`,
+    [input.itemId, studentIds[0]]
+  );
+  let entryId = found[0]?.id;
+  if (!entryId) {
+    const { rows: houses } = await s.query<{ house_id: string | null }>(
+      "select house_id from student_houses where student_id = $1 and academic_year_id = $2",
+      [studentIds[0], m.academic_year_id]
+    );
+    const { rows: created } = await s.query<{ id: string }>(
+      `insert into activity_entries (institution_id, item_id, house_id, entry_no, team_name, enrolled_by)
+       values ($1, $2, $3, (select coalesce(max(entry_no), 0) + 1 from activity_entries where item_id = $2), $4, $5)
+       returning id`,
+      [institutionId, input.itemId, houses[0]?.house_id ?? null,
+        m.participation === "group" ? (input.teamName?.trim() || null) : null, userId]
+    );
+    entryId = created[0].id;
+    await s.query(
+      `insert into activity_entry_members (institution_id, entry_id, item_id, student_id)
+       select $1, $2, $3, sid from unnest($4::uuid[]) as sid on conflict do nothing`,
+      [institutionId, entryId, input.itemId, studentIds]
+    );
+  }
+
+  const pct = input.scorePct;
+  let grade = input.grade;
+  if (!grade && pct != null) {
+    grade = pct >= num(m.grade_a_min) ? "A" : pct >= num(m.grade_b_min) ? "B" : pct >= num(m.grade_c_min) ? "C" : null;
+  }
+  const position = input.position;
+  const points =
+    (position === 1 ? num(m.points_first) : position === 2 ? num(m.points_second) : position === 3 ? num(m.points_third) : 0) +
+    (grade === "A" ? num(m.points_grade_a) : grade === "B" ? num(m.points_grade_b) : grade === "C" ? num(m.points_grade_c) : 0);
+  await s.query(
+    `insert into activity_results (institution_id, item_id, entry_id, score_pct, position, grade, points)
+     values ($1, $2, $3, $4, $5, $6, $7)
+     on conflict (entry_id) do update
+       set score_pct = excluded.score_pct, position = excluded.position, grade = excluded.grade,
+           points = excluded.points, computed_at = now()`,
+    [institutionId, input.itemId, entryId, pct, position, grade, points]
+  );
+  await recordAudit(s, { institutionId, userId, action: "import_result", module: "events", entityType: "activity_entries", entityId: entryId, after: { itemId: input.itemId, studentIds, position, grade, scorePct: pct } });
+  return { entryId };
 }
 
 export interface HouseStanding { house_id: string; name: string; color: string; points: number; firsts: number; seconds: number; thirds: number }

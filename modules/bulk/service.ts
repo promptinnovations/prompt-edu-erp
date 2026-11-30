@@ -35,6 +35,7 @@ import {
 } from "../examination/service";
 import { createCalendarEvent, CALENDAR_EVENT_TYPES } from "../calendar/service";
 import { upsertTimetablePeriod } from "../substitution/service";
+import { listEvents, listItems, recordImportedResult } from "../events/service";
 
 // ---------------------------------------------------------------------------
 // Shared types
@@ -1142,6 +1143,94 @@ const ceMarksDefinition: EntityImportDefinition = {
   },
 };
 
+/** Results of events (Arts Fest, Sports Day ...) decided outside the app. One
+ *  row per result: the event, the item (competition), the student's admission
+ *  number (a team: all members' numbers separated by ";" plus a team name) and
+ *  the place, grade and/or score. The entry is created if the student is not
+ *  enrolled in the item yet. Publish the event afterwards to show the results
+ *  in the portals and portfolios. */
+const eventResultsDefinition: EntityImportDefinition = {
+  entityType: "event_results",
+  label: "Event results (position, grade and score per item)",
+  columns: [
+    { key: "eventName", label: "Event name", required: true, aliases: ["Event"] },
+    { key: "itemName", label: "Item (competition)", required: true, aliases: ["Item", "Competition"] },
+    { key: "admissionNumbers", label: "Student admission number(s) (team: separate with ;)", required: true, aliases: ["Admission number", "Adm No", "Admission numbers"] },
+    { key: "teamName", label: "Team name (group items)", required: false, aliases: ["Team"] },
+    { key: "position", label: "Position (1, 2 or 3; blank = none)", required: false, aliases: ["Place", "Rank", "Position"] },
+    { key: "grade", label: "Grade (A, B or C; blank = from score)", required: false },
+    { key: "scorePct", label: "Score % (optional)", required: false, aliases: ["Score", "Percentage"] },
+  ],
+  sampleRow: { eventName: "Arts Fest 2026-27", itemName: "Elocution (Senior)", admissionNumbers: "2026-001", teamName: "", position: "1", grade: "A", scorePct: "92" },
+  async prepareContext(institutionId, authUserId) {
+    const [events, students] = await Promise.all([
+      listEvents(institutionId, authUserId, { allYears: true }), listStudents(institutionId, authUserId),
+    ]);
+    const itemsByKey = new Map<string, { id: string; participation: string }>();
+    for (const ev of events) {
+      for (const it of await listItems(institutionId, authUserId, ev.id)) {
+        itemsByKey.set(`${ev.id}::${normKey(it.name)}`, { id: it.id, participation: it.participation });
+      }
+    }
+    return {
+      eventsByName: new Map(events.map((e) => [normKey(e.name), { id: e.id, status: e.status }])),
+      itemsByKey,
+      studentsByAdmission: new Map(students.map((s) => [normKey(s.admission_number), s.id])),
+    };
+  },
+  parseRow(raw, context) {
+    const errors: string[] = [];
+    const eventName = req(raw, "eventName", errors);
+    const itemName = req(raw, "itemName", errors);
+    const admissionRaw = req(raw, "admissionNumbers", errors);
+    const teamName = (raw.teamName ?? "").trim();
+    const posRaw = (raw.position ?? "").trim();
+    const gradeRaw = (raw.grade ?? "").trim().toUpperCase();
+    const scoreRaw = (raw.scorePct ?? "").trim().replace(/%$/, "");
+    if (errors.length > 0) return { status: "invalid", errors };
+    const ev = (context.eventsByName as Map<string, { id: string; status: string }>).get(normKey(eventName));
+    if (!ev) errors.push(`Event "${eventName}" was not found — create it under Events first.`);
+    else if (ev.status === "published") errors.push(`Event "${eventName}" is already published — results can no longer change.`);
+    const item = ev ? (context.itemsByKey as Map<string, { id: string; participation: string }>).get(`${ev.id}::${normKey(itemName)}`) : undefined;
+    if (ev && !item) errors.push(`Item "${itemName}" was not found in "${eventName}".`);
+    const students = context.studentsByAdmission as Map<string, string>;
+    const studentIds: string[] = [];
+    for (const adm of admissionRaw.split(/[;,]/).map((x) => x.trim()).filter(Boolean)) {
+      const id = students.get(normKey(adm));
+      if (!id) errors.push(`Student admission number "${adm}" was not found.`);
+      else studentIds.push(id);
+    }
+    if (item?.participation === "individual" && studentIds.length > 1) errors.push("An individual item takes one student per row.");
+    let position: number | null = null;
+    if (posRaw) {
+      position = Number(posRaw);
+      if (!Number.isInteger(position) || position < 1 || position > 3) errors.push(`"Position" must be 1, 2 or 3.`);
+    }
+    let grade: string | null = null;
+    if (gradeRaw) {
+      if (!["A", "B", "C"].includes(gradeRaw)) errors.push(`"Grade" must be A, B or C.`);
+      else grade = gradeRaw;
+    }
+    let scorePct: number | null = null;
+    if (scoreRaw) {
+      scorePct = Number(scoreRaw);
+      if (!Number.isFinite(scorePct) || scorePct < 0 || scorePct > 100) errors.push(`"Score %" must be between 0 and 100.`);
+    }
+    if (position == null && !grade && scorePct == null) errors.push("Give a position, a grade or a score.");
+    if (errors.length > 0) return { status: "invalid", errors };
+    return {
+      status: "valid", dedupeKey: `${item!.id}:${[...studentIds].sort().join(",")}`,
+      data: { itemId: item!.id, studentIds, teamName: teamName || null, position, grade, scorePct },
+    };
+  },
+  async insertRow(institutionId, _authUserId, userId, data, scoped) {
+    await recordImportedResult(institutionId, userId, {
+      itemId: data.itemId as string, studentIds: data.studentIds as string[], teamName: data.teamName as string | null,
+      position: data.position as number | null, grade: data.grade as "A" | "B" | "C" | null, scorePct: data.scorePct as number | null,
+    }, scoped);
+  },
+};
+
 /** §504 "Add mark entry in bulk import/export" for Daily Assessment — the
  *  gap the comment at the top of this file originally flagged ("marks...
  *  import is a documented follow-up... needs an extra selection parameter
@@ -1475,6 +1564,7 @@ const registry: Record<string, EntityImportDefinition> = {
   marks: marksDefinition,
   exam_subjects: examSubjectsDefinition,
   ce_marks: ceMarksDefinition,
+  event_results: eventResultsDefinition,
   daily_assessment_marks: dailyAssessmentMarksDefinition,
 };
 

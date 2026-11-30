@@ -24,6 +24,7 @@ import {
   generateImportTemplate, stageImport, confirmImport, listRecentImportBatches,
   exportRows, exportDefinitions, listImportEntityTypes,
 } from "../../modules/bulk/service";
+import { createEvent, createItem, setEventStatus, listEntries, listEvents } from "../../modules/events/service";
 
 let institutionA: string;
 let institutionB: string;
@@ -76,7 +77,7 @@ describe("Import entity catalogue + templates (§Q.1, §Q.3)", () => {
   it("listImportEntityTypes() exposes the v1 target entities", () => {
     const types = listImportEntityTypes().map((t) => t.entityType).sort();
     expect(types).toEqual(
-      ["achievements", "calendar_events", "ce_marks", "classes", "daily_assessment_marks", "enrollments", "exam_subjects", "examinations", "library_books", "marks", "parents",
+      ["achievements", "calendar_events", "ce_marks", "classes", "daily_assessment_marks", "enrollments", "event_results", "exam_subjects", "examinations", "library_books", "marks", "parents",
         "sections", "staff", "staff_roles", "staff_logins", "class_subjects", "teacher_assignments", "student_logins", "students", "subjects", "timetable_periods"].sort()
     );
   });
@@ -600,6 +601,46 @@ describe("Exam set-up + CE marks bulk import (Term 1 style: written + CE per sub
     expect(ceGrid.marks.find((m) => m.student_id === student.id)?.marks_obtained).toBe("9.00");
     const teGrid = await getMarksGrid(institutionA, adminAuth, botany.exam_subject_id);
     expect(teGrid.find((r) => r.student_id === student.id)?.marks_obtained).toBe("24.00");
+  });
+});
+
+describe("Event results import", () => {
+  it("creates the entry, stores position / grade / points, and survives publishing", async () => {
+    const ev = await createEvent(institutionA, adminAuth, adminUserId, { name: "Import Fest", kind: "arts", startDate: "2026-12-01" });
+    const item = await createItem(institutionA, adminAuth, adminUserId, ev.id, {
+      name: "Elocution", participation: "individual", pointsFirst: 5, pointsSecond: 3, pointsThird: 1, pointsGradeA: 2,
+    });
+    const header = ["Event name", "Item (competition)", "Student admission number(s) (team: separate with ;)", "Team name (group items)", "Position (1, 2 or 3; blank = none)", "Grade (A, B or C; blank = from score)", "Score % (optional)"];
+    const staged = await stageImport(institutionA, adminAuth, adminUserId, {
+      entityType: "event_results", filename: "ev.csv", format: "csv",
+      fileBuffer: xlsxToCsvLikeRows(header, [
+        ["Import Fest", "Elocution", "EXIST-1", "", "1", "A", "92"], // valid
+        ["Import Fest", "Elocution", "NOPE-9", "", "1", "", ""], // invalid: unknown student
+        ["Import Fest", "Elocution", "EXIST-1", "", "", "", ""], // invalid: nothing to record
+        ["Import Fest", "Nothing", "EXIST-1", "", "2", "", ""], // invalid: unknown item
+      ]),
+    });
+    expect(staged.rows.map((r) => r.status)).toEqual(["valid", "invalid", "invalid", "invalid"]);
+    expect((await confirmImport(institutionA, adminAuth, adminUserId, staged.batchId)).importedRows).toBe(1);
+
+    const entries = await listEntries(institutionA, adminAuth, item.id);
+    expect(entries).toHaveLength(1);
+    expect(entries[0].position).toBe(1);
+    expect(entries[0].grade).toBe("A");
+    expect(entries[0].points).toBe(7); // 5 for 1st + 2 for grade A
+
+    await setEventStatus(institutionA, adminAuth, adminUserId, ev.id, "published");
+    const after = await listEntries(institutionA, adminAuth, item.id);
+    expect(after[0].position).toBe(1);
+    expect(after[0].points).toBe(7);
+    expect((await listEvents(institutionA, adminAuth, { allYears: true })).find((e) => e.id === ev.id)?.status).toBe("published");
+
+    const late = await stageImport(institutionA, adminAuth, adminUserId, {
+      entityType: "event_results", filename: "ev2.csv", format: "csv",
+      fileBuffer: xlsxToCsvLikeRows(header, [["Import Fest", "Elocution", "EXIST-1", "", "2", "", ""]]),
+    });
+    expect(late.rows[0].status).toBe("invalid");
+    expect(late.rows[0].errors[0]).toMatch(/already published/);
   });
 });
 
