@@ -18,7 +18,7 @@ import { createClass, createSection, createSubject, listClasses, listSections, l
 import { createStudent, listStudents, enrollStudent, getCurrentEnrollment } from "../../modules/students/service";
 import {
   listExamTypes, listExaminations, listDailyAssessments,
-  createExamination, addExamClass, addExamSubject, getMarksGrid,
+  createExamination, addExamClass, addExamSubject, getMarksGrid, getCeMarksGrid,
 } from "../../modules/examination/service";
 import {
   generateImportTemplate, stageImport, confirmImport, listRecentImportBatches,
@@ -76,7 +76,7 @@ describe("Import entity catalogue + templates (§Q.1, §Q.3)", () => {
   it("listImportEntityTypes() exposes the v1 target entities", () => {
     const types = listImportEntityTypes().map((t) => t.entityType).sort();
     expect(types).toEqual(
-      ["achievements", "calendar_events", "classes", "daily_assessment_marks", "enrollments", "examinations", "library_books", "marks", "parents",
+      ["achievements", "calendar_events", "ce_marks", "classes", "daily_assessment_marks", "enrollments", "exam_subjects", "examinations", "library_books", "marks", "parents",
         "sections", "staff", "staff_roles", "staff_logins", "class_subjects", "teacher_assignments", "student_logins", "students", "subjects", "timetable_periods"].sort()
     );
   });
@@ -536,6 +536,70 @@ describe("Confirm: commits valid rows, transactional atomicity across the whole 
 
   it("confirming an unknown batch id throws", async () => {
     await expect(confirmImport(institutionA, adminAuth, adminUserId, "00000000-0000-0000-0000-000000000000")).rejects.toThrow(/not found/);
+  });
+});
+
+describe("Exam set-up + CE marks bulk import (Term 1 style: written + CE per subject, per class)", () => {
+  it("sets up subjects with maximum + CE per class, then loads written marks and CE marks, and results use both", async () => {
+    const examType = (await listExamTypes(institutionA, adminAuth)).find((t) => !t.is_daily_assessment)!;
+    const year = await getCurrentAcademicYear(institutionA, adminAuth);
+    const exam = await createExamination(institutionA, adminAuth, adminUserId, {
+      examTypeId: examType.id, academicYearId: year!.id, name: "Setup Sheet Term 1",
+    });
+    await createSubject(institutionA, adminAuth, adminUserId, { name: "Uloomuddeen Test" });
+    const setupHeader = ["Examination name", "Class", "Subject", "Written exam (TE) maximum marks", "Pass marks (blank = 35% of the maximum)", "CE maximum marks (blank = no CE for this subject)"];
+    const setup = await stageImport(institutionA, adminAuth, adminUserId, {
+      entityType: "exam_subjects", filename: "setup.csv", format: "csv",
+      fileBuffer: xlsxToCsvLikeRows(setupHeader, [
+        ["Setup Sheet Term 1", "Grade 6", "Botany", "30", "", "10"], // valid, with CE
+        ["Setup Sheet Term 1", "Grade 6", "Uloomuddeen Test", "100", "", ""], // valid, no CE
+        ["Setup Sheet Term 1", "Grade 6", "Botany", "25", "", "10"], // invalid: different maximum for same subject
+        ["No Such Exam", "Grade 6", "Botany", "30", "", "10"], // invalid: exam missing
+      ]),
+    });
+    expect(setup.rows.map((r) => `${r.status} ${r.errors.join("|")}`)).toEqual(["valid ", "valid ", expect.stringContaining("invalid"), expect.stringContaining("invalid")]);
+    expect(setup.rows[2].errors[0]).toMatch(/one maximum per examination/);
+    expect((await confirmImport(institutionA, adminAuth, adminUserId, setup.batchId)).importedRows).toBe(2);
+
+    const subjects = await listSubjects(institutionA, adminAuth);
+    const { listAllExamSubjectsWithNames } = await import("../../modules/examination/service");
+    const all = await listAllExamSubjectsWithNames(institutionA, adminAuth);
+    const botany = all.find((x) => x.examination_name === "Setup Sheet Term 1" && x.subject_name === "Botany")!;
+    expect(Number(botany.max_marks)).toBe(30);
+    expect(subjects.length).toBeGreaterThan(0);
+
+    const te = await stageImport(institutionA, adminAuth, adminUserId, {
+      entityType: "marks", filename: "te.csv", format: "csv",
+      fileBuffer: xlsxToCsvLikeRows(
+        ["Examination name", "Subject", "Student admission number", "Marks obtained (leave blank to leave this student's mark untouched)", "Absent? (yes/no)"],
+        [["Setup Sheet Term 1", "Botany", "EXIST-1", "24", ""]]),
+    });
+    expect(te.rows[0].status).toBe("valid");
+    await confirmImport(institutionA, adminAuth, adminUserId, te.batchId);
+
+    const ceHeader = ["Examination name", "Subject", "Student admission number", "CE marks obtained (leave blank to leave this student's mark untouched)", "Absent? (yes/no)"];
+    const ce = await stageImport(institutionA, adminAuth, adminUserId, {
+      entityType: "ce_marks", filename: "ce.csv", format: "csv",
+      fileBuffer: xlsxToCsvLikeRows(ceHeader, [
+        ["Setup Sheet Term 1", "Botany", "EXIST-1", "9", ""], // valid
+        ["Setup Sheet Term 1", "Botany", "EXIST-1", "11", ""], // invalid: above CE maximum (10)
+        ["Setup Sheet Term 1", "Uloomuddeen Test", "EXIST-1", "5", ""], // invalid: this subject has no CE
+      ]),
+    });
+    expect(ce.rows[0].status).toBe("valid");
+    expect(ce.rows[1].status).toBe("invalid");
+    expect(ce.rows[1].errors[0]).toMatch(/can't exceed the CE maximum/);
+    expect(ce.rows[2].status).toBe("invalid");
+    expect(ce.rows[2].errors[0]).toMatch(/has no CE/);
+    expect((await confirmImport(institutionA, adminAuth, adminUserId, ce.batchId)).importedRows).toBe(1);
+
+    const student = (await listStudents(institutionA, adminAuth)).find((s) => s.admission_number === "EXIST-1")!;
+    const ceGrid = await getCeMarksGrid(institutionA, adminAuth, botany.exam_subject_id);
+    expect(ceGrid.components).toHaveLength(1);
+    expect(Number(ceGrid.components[0].max_marks)).toBe(10);
+    expect(ceGrid.marks.find((m) => m.student_id === student.id)?.marks_obtained).toBe("9.00");
+    const teGrid = await getMarksGrid(institutionA, adminAuth, botany.exam_subject_id);
+    expect(teGrid.find((r) => r.student_id === student.id)?.marks_obtained).toBe("24.00");
   });
 });
 

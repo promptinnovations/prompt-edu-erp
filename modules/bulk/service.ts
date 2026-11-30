@@ -31,7 +31,7 @@ import { submitAchievement, listAchievementCategories, listAchievementLevels } f
 import { createStudentLoginAccount } from "../portal/service";
 import {
   createExamination, listExamTypes, listExaminations, getOrCreateDailyAssessmentSession, upsertDailyAssessmentMark,
-  listAllExamSubjectsWithNames, enterMarks, computeResults,
+  listAllExamSubjectsWithNames, enterMarks, computeResults, addExamSubjectLine, enterCeMarks,
 } from "../examination/service";
 import { createCalendarEvent, CALENDAR_EVENT_TYPES } from "../calendar/service";
 import { upsertTimetablePeriod } from "../substitution/service";
@@ -979,6 +979,169 @@ const marksDefinition: EntityImportDefinition = {
   },
 };
 
+/** Exam set-up from a sheet: one row = one subject for one class in an
+ *  existing examination (written-exam maximum, pass marks, and an optional CE
+ *  maximum). Creates what the manual Exam planner would: the class in the
+ *  exam's scope, the exam subject (one maximum per subject per exam, so
+ *  classes that need a different maximum for the same subject belong in a
+ *  separate examination), the subject-for-class link, and the CE component
+ *  (Total mode). Run this BEFORE the "Marks" and "CE marks" imports. */
+const examSubjectsDefinition: EntityImportDefinition = {
+  entityType: "exam_subjects",
+  label: "Exam set-up (subjects, maximum marks and CE, per class)",
+  columns: [
+    { key: "examinationName", label: "Examination name", required: true },
+    { key: "className", label: "Class", required: true, aliases: ["Class name", "Std"] },
+    { key: "subjectName", label: "Subject", required: true },
+    { key: "maxMarks", label: "Written exam (TE) maximum marks", required: true, aliases: ["Maximum marks", "TE maximum"] },
+    { key: "passMarks", label: "Pass marks (blank = 35% of the maximum)", required: false },
+    { key: "ceMax", label: "CE maximum marks (blank = no CE for this subject)", required: false },
+  ],
+  sampleRow: { examinationName: "Term 1 Examination 2026-27", className: "5", subjectName: "Mathematics", maxMarks: "30", passMarks: "", ceMax: "10" },
+  async prepareContext(institutionId, authUserId) {
+    const [exams, classes, subjects, examSubjects] = await Promise.all([
+      listExaminations(institutionId, authUserId), listClasses(institutionId, authUserId),
+      listSubjects(institutionId, authUserId), listAllExamSubjectsWithNames(institutionId, authUserId),
+    ]);
+    return {
+      examsByName: new Map(exams.map((e) => [normKey(e.name), e.id])),
+      classesByName: new Map(classes.map((c) => [normKey(c.name), c.id])),
+      subjectsByName: new Map(subjects.map((x) => [normKey(x.name), x.id])),
+      existingMax: new Map(examSubjects.map((es) => [`${es.examination_id}::${es.subject_id}`, Number(es.max_marks)])),
+      fileSetup: new Map<string, { max: number; ce: number | null }>(),
+    };
+  },
+  parseRow(raw, context) {
+    const errors: string[] = [];
+    const examinationName = req(raw, "examinationName", errors);
+    const className = req(raw, "className", errors);
+    const subjectName = req(raw, "subjectName", errors);
+    const maxRaw = req(raw, "maxMarks", errors);
+    const passRaw = (raw.passMarks ?? "").trim();
+    const ceRaw = (raw.ceMax ?? "").trim();
+    if (errors.length > 0) return { status: "invalid", errors };
+    const examinationId = (context.examsByName as Map<string, string>).get(normKey(examinationName));
+    if (!examinationId) errors.push(`Examination "${examinationName}" was not found — create it first (Examinations import or the Examinations page).`);
+    const classId = (context.classesByName as Map<string, string>).get(normKey(className));
+    if (!classId) errors.push(`Class "${className}" was not found.`);
+    const subjectId = (context.subjectsByName as Map<string, string>).get(normKey(subjectName));
+    if (!subjectId) errors.push(`Subject "${subjectName}" was not found — add it first.`);
+    const maxMarks = Number(maxRaw);
+    if (!Number.isFinite(maxMarks) || maxMarks <= 0) errors.push(`"Written exam maximum" must be a number above 0.`);
+    let passMarks = Number.isFinite(maxMarks) ? Math.round(maxMarks * 0.35 * 100) / 100 : 0;
+    if (passRaw) {
+      passMarks = Number(passRaw);
+      if (!Number.isFinite(passMarks) || passMarks < 0) errors.push(`"Pass marks" must be a number, 0 or more.`);
+      else if (Number.isFinite(maxMarks) && passMarks > maxMarks) errors.push(`"Pass marks" can't be more than the maximum.`);
+    }
+    let ceMax: number | null = null;
+    if (ceRaw) {
+      ceMax = Number(ceRaw);
+      if (!Number.isFinite(ceMax) || ceMax < 0) errors.push(`"CE maximum" must be a number, 0 or more.`);
+      else if (ceMax === 0) ceMax = null;
+    }
+    if (errors.length > 0) return { status: "invalid", errors };
+    const subjectKey = `${examinationId}::${subjectId}`;
+    const existing = (context.existingMax as Map<string, number>).get(subjectKey);
+    const inFile = (context.fileSetup as Map<string, { max: number; ce: number | null }>).get(subjectKey);
+    const priorMax = existing ?? inFile?.max;
+    if (priorMax != null && priorMax !== maxMarks) {
+      return { status: "invalid", errors: [`"${subjectName}" already has a maximum of ${priorMax} in this examination. One subject has one maximum per examination — put classes with a different maximum in a separate examination.`] };
+    }
+    if (inFile && inFile.ce !== ceMax) {
+      return { status: "invalid", errors: [`"${subjectName}" has a different CE maximum in another row of this examination (${inFile.ce ?? "none"}).`] };
+    }
+    (context.fileSetup as Map<string, { max: number; ce: number | null }>).set(subjectKey, { max: maxMarks, ce: ceMax });
+    return {
+      status: "valid", dedupeKey: `${examinationId}:${classId}:${subjectId}`,
+      data: { examinationId, classId, subjectId, maxMarks, passMarks, ceMax },
+    };
+  },
+  async insertRow(institutionId, authUserId, userId, data, scoped) {
+    await addExamSubjectLine(institutionId, userId, {
+      examinationId: data.examinationId as string, classId: data.classId as string, subjectId: data.subjectId as string,
+      maxMarks: data.maxMarks as number, passMarks: data.passMarks as number, ceMax: data.ceMax as number | null,
+    }, scoped);
+  },
+};
+
+/** CE (continuous evaluation) marks from a sheet — the counterpart of the
+ *  "Marks" import for the CE part of a subject. The subject must already have
+ *  a CE maximum (see "Exam set-up"). Same rules as the manual CE grid: a blank
+ *  cell leaves the mark alone; Absent = yes records the student absent for CE. */
+const ceMarksDefinition: EntityImportDefinition = {
+  entityType: "ce_marks",
+  label: "CE marks (continuous evaluation)",
+  columns: [
+    { key: "examinationName", label: "Examination name", required: true },
+    { key: "subjectName", label: "Subject", required: true },
+    { key: "admissionNumber", label: "Student admission number", required: true },
+    { key: "marksObtained", label: "CE marks obtained (leave blank to leave this student's mark untouched)", required: false },
+    { key: "absent", label: "Absent? (yes/no)", required: false },
+  ],
+  sampleRow: { examinationName: "Term 1 Examination 2026-27", subjectName: "Mathematics", admissionNumber: "2026-001", marksObtained: "9", absent: "" },
+  async prepareContext(institutionId, authUserId) {
+    const [examSubjects, students] = await Promise.all([
+      listAllExamSubjectsWithNames(institutionId, authUserId), listStudents(institutionId, authUserId),
+    ]);
+    const db = await getDbClient();
+    const comps = await db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+      const { rows } = await scoped.query<{ id: string; exam_subject_id: string; max_marks: string }>(
+        "select id, exam_subject_id, max_marks from exam_ce_components where name = 'CE'"
+      );
+      return rows;
+    });
+    const compByExamSubject = new Map(comps.map((c) => [c.exam_subject_id, { componentId: c.id, maxMarks: Number(c.max_marks) }]));
+    return {
+      examSubjectsByKey: new Map(examSubjects.map((es) => [
+        `${normKey(es.examination_name)}::${normKey(es.subject_name)}`,
+        { examSubjectId: es.exam_subject_id, examinationId: es.examination_id, ...(compByExamSubject.get(es.exam_subject_id) ?? { componentId: null, maxMarks: 0 }) },
+      ])),
+      studentsByAdmissionNumber: new Map(students.map((s) => [normKey(s.admission_number), s.id])),
+    };
+  },
+  parseRow(raw, context) {
+    const errors: string[] = [];
+    const examinationName = req(raw, "examinationName", errors);
+    const subjectName = req(raw, "subjectName", errors);
+    const admissionNumber = req(raw, "admissionNumber", errors);
+    if (errors.length > 0) return { status: "invalid", errors };
+    const examSubject = (context.examSubjectsByKey as Map<string, { examSubjectId: string; examinationId: string; componentId: string | null; maxMarks: number }>)
+      .get(`${normKey(examinationName)}::${normKey(subjectName)}`);
+    if (!examSubject) errors.push(`"${subjectName}" is not set up in examination "${examinationName}" — import "Exam set-up" first.`);
+    else if (!examSubject.componentId) errors.push(`"${subjectName}" has no CE in this examination — give it a CE maximum in "Exam set-up" first.`);
+    const studentId = (context.studentsByAdmissionNumber as Map<string, string>).get(normKey(admissionNumber));
+    if (!studentId) errors.push(`Student admission number "${admissionNumber}" was not found.`);
+    const absentRaw = normKey(raw.absent);
+    const isAbsent = absentRaw === "yes" || absentRaw === "y" || absentRaw === "true" || absentRaw === "1";
+    const marksRaw = (raw.marksObtained ?? "").trim();
+    let marksObtained: number | null = null;
+    if (!isAbsent && marksRaw) {
+      marksObtained = Number(marksRaw);
+      if (!Number.isFinite(marksObtained)) errors.push(`"CE marks" must be a number.`);
+      else if (marksObtained < 0) errors.push(`"CE marks" can't be negative.`);
+      else if (examSubject?.componentId && marksObtained > examSubject.maxMarks) errors.push(`"CE marks" (${marksObtained}) can't exceed the CE maximum (${examSubject.maxMarks}).`);
+    }
+    if (errors.length > 0) return { status: "invalid", errors };
+    return {
+      status: "valid", dedupeKey: `${examSubject!.componentId}:${studentId}`,
+      data: { examSubjectId: examSubject!.examSubjectId, examinationId: examSubject!.examinationId, componentId: examSubject!.componentId, studentId, marksObtained, isAbsent },
+    };
+  },
+  async insertRow(institutionId, authUserId, userId, data, scoped) {
+    await enterCeMarks(institutionId, authUserId, userId, data.examSubjectId as string, [{
+      studentId: data.studentId as string, componentId: data.componentId as string,
+      marksObtained: data.marksObtained as number | null, isAbsent: data.isAbsent as boolean,
+    }], { allowWhenClosed: true }, scoped);
+  },
+  async afterCommit(institutionId, authUserId, insertedRows) {
+    const examinationIds = new Set(insertedRows.map((r) => r.examinationId as string));
+    for (const examinationId of examinationIds) {
+      await computeResults(institutionId, authUserId, examinationId);
+    }
+  },
+};
+
 /** §504 "Add mark entry in bulk import/export" for Daily Assessment — the
  *  gap the comment at the top of this file originally flagged ("marks...
  *  import is a documented follow-up... needs an extra selection parameter
@@ -1310,6 +1473,8 @@ const registry: Record<string, EntityImportDefinition> = {
   timetable_periods: timetablePeriodsDefinition,
   examinations: examinationsDefinition,
   marks: marksDefinition,
+  exam_subjects: examSubjectsDefinition,
+  ce_marks: ceMarksDefinition,
   daily_assessment_marks: dailyAssessmentMarksDefinition,
 };
 

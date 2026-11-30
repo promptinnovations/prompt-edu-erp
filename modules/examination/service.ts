@@ -909,6 +909,71 @@ export async function listAllExamSubjectsWithNames(institutionId: string, authUs
   });
 }
 
+/** Bulk exam set-up (one line = one subject for one class): makes sure the
+ *  examination covers the class, the subject exists in the examination (with
+ *  its written-exam maximum and pass marks), the subject is offered to that
+ *  class, and — when a CE maximum is given — switches Continuous Evaluation
+ *  on in Total mode and sets the subject's single CE component. Idempotent:
+ *  re-running the same line changes nothing. Runs inside the import's
+ *  transaction (scoped). The same rules as the manual planner otherwise:
+ *  a finalized examination is refused. */
+export async function addExamSubjectLine(
+  institutionId: string, userId: string,
+  input: { examinationId: string; classId: string; subjectId: string; maxMarks: number; passMarks: number; ceMax: number | null },
+  scoped: DbClient
+): Promise<{ examSubjectId: string }> {
+  const { rows: ex } = await scoped.query<{ finalized: boolean }>(
+    "select finalized_at is not null as finalized from examinations where id = $1", [input.examinationId]
+  );
+  if (!ex[0]) throw new Error("Examination not found.");
+  if (ex[0].finalized) throw new Error("This examination has been finalized — its set-up is locked.");
+  await scoped.query(
+    `insert into exam_classes (institution_id, examination_id, class_id, section_id)
+     select $1, $2, $3, null
+      where not exists (select 1 from exam_classes where examination_id = $2 and class_id = $3 and section_id is null)`,
+    [institutionId, input.examinationId, input.classId]
+  );
+  const { rows: found } = await scoped.query<{ id: string }>(
+    "select id from exam_subjects where examination_id = $1 and subject_id = $2", [input.examinationId, input.subjectId]
+  );
+  let examSubjectId = found[0]?.id;
+  if (!examSubjectId) {
+    const { rows } = await scoped.query<{ id: string }>(
+      `insert into exam_subjects (institution_id, examination_id, subject_id, max_marks, pass_marks)
+       values ($1, $2, $3, $4, $5) returning id`,
+      [institutionId, input.examinationId, input.subjectId, input.maxMarks, input.passMarks]
+    );
+    examSubjectId = rows[0].id;
+  }
+  await scoped.query(
+    `insert into exam_subject_classes (institution_id, examination_id, exam_subject_id, class_id)
+     values ($1, $2, $3, $4) on conflict do nothing`,
+    [institutionId, input.examinationId, examSubjectId, input.classId]
+  );
+  if (input.ceMax != null && input.ceMax > 0) {
+    await scoped.query(
+      `update examinations set ce_mode = case when ce_enabled then ce_mode else 'total' end, ce_enabled = true where id = $1`,
+      [input.examinationId]
+    );
+    const { rows: comp } = await scoped.query<{ id: string }>(
+      "select id from exam_ce_components where exam_subject_id = $1 and name = $2", [examSubjectId, TOTAL_MODE_CE_COMPONENT_NAME]
+    );
+    if (comp[0]) {
+      await scoped.query("update exam_ce_components set max_marks = $1 where id = $2", [input.ceMax, comp[0].id]);
+    } else {
+      await scoped.query(
+        `insert into exam_ce_components (institution_id, exam_subject_id, name, max_marks, sort_order) values ($1, $2, $3, $4, 0)`,
+        [institutionId, examSubjectId, TOTAL_MODE_CE_COMPONENT_NAME, input.ceMax]
+      );
+    }
+  }
+  await recordAudit(scoped, {
+    institutionId, userId, action: "update", module: "examination", entityType: "exam_scope", entityId: input.examinationId,
+    after: { classId: input.classId, subjectId: input.subjectId, maxMarks: input.maxMarks, passMarks: input.passMarks, ceMax: input.ceMax },
+  });
+  return { examSubjectId };
+}
+
 export async function addExamClass(
   institutionId: string, authUserId: string, examinationId: string, classId: string, sectionId?: string | null
 ): Promise<void> {
@@ -2026,11 +2091,11 @@ const ceMarkEntrySchema = z.array(z.object({
  *  (opts.allowWhenClosed) is not. */
 export async function enterCeMarks(
   institutionId: string, authUserId: string, userId: string, examSubjectId: string, entries: z.infer<typeof ceMarkEntrySchema>,
-  opts: { allowWhenClosed?: boolean } = {}
+  opts: { allowWhenClosed?: boolean } = {},
+  scopedClient?: DbClient // bulk "CE marks" import: lets every row of a batch commit inside one transaction
 ): Promise<{ updated: number; skippedLocked: number }> {
   const data = ceMarkEntrySchema.parse(entries);
-  const db = await getDbClient();
-  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+  const run = async (scoped: DbClient) => {
     await assertExamSubjectNotFinalized(scoped, examSubjectId);
     if (!opts.allowWhenClosed) await assertMarkEntryOpenForTeachers(scoped, examSubjectId);
     const { rows: comps } = await scoped.query<{ id: string; max_marks: string }>(
@@ -2065,7 +2130,10 @@ export async function enterCeMarks(
       updated++;
     }
     return { updated, skippedLocked };
-  });
+  };
+  if (scopedClient) return run(scopedClient);
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, run);
 }
 
 /** enterCeMarks() + the same best-effort live recompute enterMarksAndRecompute() does. */
