@@ -3678,6 +3678,79 @@ export async function getOrCreateDailyAssessmentSession(
   return created.id;
 }
 
+export interface DailySeriesColumn {
+  /** 1-based, counted from the class's very first daily assessment. */
+  series_no: number; id: string; assessment_date: string; subject_name: string; max_marks: string;
+}
+export interface DailySeriesStudent {
+  student_id: string; student_name: string; admission_number: string; roll_number: number | null;
+  /** keyed by daily_assessments.id: a number, "AB" (absent) or absent from the map (no mark). */
+  cells: Record<string, number | "AB">;
+  total: number; max_total: number;
+}
+
+/** The "Roll / Name / SERIES 1..N / TOTAL" grid: one column per assessment
+ *  session of the class (optionally one subject), numbered 1.. from the
+ *  class's FIRST daily assessment ever (so September can start at Series 21),
+ *  showing only the sessions of this month's register. Absent = "AB", and is
+ *  excluded from the total, as in the consolidated result. Read-time only. */
+export async function getDailyAssessmentSeriesGrid(
+  institutionId: string, authUserId: string, examinationId: string, classId: string, subjectId?: string
+): Promise<{ columns: DailySeriesColumn[]; students: DailySeriesStudent[] }> {
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const subjectFilter = subjectId ? "and da.subject_id = $2" : "";
+    const params = subjectId ? [classId, subjectId] : [classId];
+    const { rows: all } = await scoped.query<{ id: string; examination_id: string; assessment_date: string; subject_name: string; max_marks: string }>(
+      `select da.id, da.examination_id, da.assessment_date::text, sub.name as subject_name, da.max_marks::text
+         from daily_assessments da
+         join subjects sub on sub.id = da.subject_id
+        where da.class_id = $1 ${subjectFilter}
+        order by da.assessment_date asc, da.created_at asc`,
+      params
+    );
+    const columns: DailySeriesColumn[] = all
+      .map((r, i) => ({ series_no: i + 1, id: r.id, assessment_date: r.assessment_date, subject_name: r.subject_name, max_marks: r.max_marks, examination_id: r.examination_id }))
+      .filter((c) => c.examination_id === examinationId)
+      .map(({ examination_id: _e, ...c }) => c);
+    if (columns.length === 0) return { columns, students: [] };
+
+    const ids = columns.map((c) => c.id);
+    const maxById = new Map(columns.map((c) => [c.id, Number(c.max_marks)]));
+    const { rows: roster } = await scoped.query<{ student_id: string; student_name: string; admission_number: string; roll_number: number | null; gender: string | null; section_name: string | null }>(
+      `select s.id as student_id, s.full_name as student_name, s.admission_number, se.roll_number, s.gender, sec.name as section_name
+         from student_enrollments se
+         join students s on s.id = se.student_id
+         left join sections sec on sec.id = se.section_id
+        where se.class_id = $1 and se.status = 'active'`,
+      [classId]
+    );
+    const { rows: marks } = await scoped.query<{ daily_assessment_id: string; student_id: string; marks_obtained: string | null; is_absent: boolean }>(
+      "select daily_assessment_id, student_id, marks_obtained::text, is_absent from daily_assessment_marks where daily_assessment_id = any($1::uuid[])",
+      [ids]
+    );
+    const byStudent = new Map<string, Record<string, number | "AB">>();
+    const totals = new Map<string, { t: number; m: number }>();
+    for (const m of marks) {
+      const cells = byStudent.get(m.student_id) ?? {};
+      const tot = totals.get(m.student_id) ?? { t: 0, m: 0 };
+      if (m.is_absent) cells[m.daily_assessment_id] = "AB";
+      else if (m.marks_obtained !== null) {
+        cells[m.daily_assessment_id] = Number(m.marks_obtained);
+        tot.t += Number(m.marks_obtained);
+        tot.m += maxById.get(m.daily_assessment_id) ?? 0;
+      }
+      byStudent.set(m.student_id, cells);
+      totals.set(m.student_id, tot);
+    }
+    const students = sortRoster(roster.map((r) => ({ ...r, full_name: r.student_name }))).map((r): DailySeriesStudent => ({
+      student_id: r.student_id, student_name: r.student_name, admission_number: r.admission_number, roll_number: r.roll_number,
+      cells: byStudent.get(r.student_id) ?? {}, total: totals.get(r.student_id)?.t ?? 0, max_total: totals.get(r.student_id)?.m ?? 0,
+    }));
+    return { columns, students };
+  });
+}
+
 export interface DailyConsolidatedRow {
   student_id: string; student_name: string; admission_number: string;
   roll_number: number | null; gender: string | null; section_name: string | null;

@@ -1,11 +1,12 @@
 import AddDailyAssessmentForm, { type ClassOption, type SubjectOption } from "./AddDailyAssessmentForm";
 import DailyAssessmentRegisterTable from "./DailyAssessmentRegisterTable";
 import DailyAssessmentFilters from "./DailyAssessmentFilters";
+import DailySeriesGrid from "./DailySeriesGrid";
 import { BarChart, type ChartDatum } from "../../../components/charts/ResultCharts";
 import { PASS_COLOR, FAIL_COLOR } from "../../../../modules/examination/service";
 import type {
   DailyAssessmentRow, DailyConsolidatedRow, DailyAssessmentSubjectAnalysisRow,
-  DailyAssessmentClassAnalysisRow, DailyAssessmentStudentAnalysisRow,
+  DailyAssessmentClassAnalysisRow, DailyAssessmentStudentAnalysisRow, DailySeriesColumn, DailySeriesStudent,
 } from "../../../../modules/examination/service";
 
 function fmt(n: string | number | null) {
@@ -34,10 +35,11 @@ function colorForPercent(pct: number): string {
  *  analysis) rather than spread across several new routes, matching "avoid
  *  unnecessary separate tables or modules" applied to the UI too. */
 export default function DailyAssessmentSection({
-  examinationId, canManage, classes, subjectsByClass, allSubjects, entries,
-  classParam, subjectParam, consolidated, subjectAnalysis, classAnalysis, studentAnalysis,
+  examinationId, examinationTitle, canManage, classes, subjectsByClass, allSubjects, entries,
+  classParam, subjectParam, consolidated, seriesGrid, subjectAnalysis, classAnalysis, studentAnalysis,
 }: {
   examinationId: string;
+  examinationTitle: string;
   canManage: boolean;
   classes: ClassOption[];
   subjectsByClass: Record<string, SubjectOption[]>;
@@ -46,6 +48,7 @@ export default function DailyAssessmentSection({
   classParam: string;
   subjectParam: string;
   consolidated: DailyConsolidatedRow[];
+  seriesGrid: { columns: DailySeriesColumn[]; students: DailySeriesStudent[] };
   subjectAnalysis: DailyAssessmentSubjectAnalysisRow[];
   classAnalysis: DailyAssessmentClassAnalysisRow[];
   studentAnalysis: DailyAssessmentStudentAnalysisRow[];
@@ -70,6 +73,16 @@ export default function DailyAssessmentSection({
             classes={classes} subjectsByClass={subjectsByClass} allSubjects={allSubjects} canManage={canManage}
           />
         </div>
+      </section>
+
+      <section className="rounded-card border bg-white p-5">
+        <h2 className="mb-1 text-sm font-semibold text-[var(--heading)]">Series-wise result</h2>
+        <p className="mb-3 text-xs text-zinc-500">One column per assessment, numbered from the class&apos;s first daily assessment. AB = absent. Uses the class and subject selected below.</p>
+        {classParam ? (
+          <DailySeriesGrid title={examinationTitle} columns={seriesGrid.columns} students={seriesGrid.students} />
+        ) : (
+          <p className="text-sm text-zinc-500">Choose a class in the filter below to see the series-wise result.</p>
+        )}
       </section>
 
       <section className="rounded-card border bg-white p-5">

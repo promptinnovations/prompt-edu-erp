@@ -5,7 +5,7 @@ import { can } from "../../../../services/permissions/permission-service";
 import { listClasses, listSubjects, listClassSubjects } from "../../../../modules/academic/service";
 import {
   getExamination, listExamSubjects, getResults, listExamTypes,
-  listDailyAssessments, getDailyAssessmentConsolidatedResult,
+  listDailyAssessments, getDailyAssessmentConsolidatedResult, getDailyAssessmentSeriesGrid,
   getDailyAssessmentSubjectAnalysis, getDailyAssessmentClassAnalysis, getDailyAssessmentStudentAnalysis,
   listCeComponents, getExamScopePlan, listExamSubjectGrades, getExamSubjectClassIds,
   DEFAULT_OVERALL_PASS_PCT, PASS_COLOR, FAIL_COLOR, examinationWorkflowStatus,
@@ -62,8 +62,9 @@ export default async function ExaminationDetailPage({
     const allSubjects = subjects.map((s) => ({ id: s.id, name: s.name }));
     const classOptions = classes.map((c) => ({ id: c.id, name: c.name }));
 
-    const [consolidated, subjectAnalysis, classAnalysis, studentAnalysis] = await Promise.all([
+    const [consolidated, seriesGrid, subjectAnalysis, classAnalysis, studentAnalysis] = await Promise.all([
       classParam ? getDailyAssessmentConsolidatedResult(institutionId, authUserId, id, classParam, subjectParam || undefined) : Promise.resolve([]),
+      classParam ? getDailyAssessmentSeriesGrid(institutionId, authUserId, id, classParam, subjectParam || undefined) : Promise.resolve({ columns: [], students: [] }),
       getDailyAssessmentSubjectAnalysis(institutionId, authUserId, id),
       getDailyAssessmentClassAnalysis(institutionId, authUserId, id),
       classParam ? getDailyAssessmentStudentAnalysis(institutionId, authUserId, id, classParam) : Promise.resolve([]),
@@ -83,6 +84,7 @@ export default async function ExaminationDetailPage({
         </div>
         <DailyAssessmentSection
           examinationId={id}
+          examinationTitle={examination.name}
           canManage={can(ctx.permissions, "marks.enter")}
           classes={classOptions}
           subjectsByClass={subjectsByClass}
@@ -91,6 +93,7 @@ export default async function ExaminationDetailPage({
           classParam={classParam ?? ""}
           subjectParam={subjectParam ?? ""}
           consolidated={consolidated}
+          seriesGrid={seriesGrid}
           subjectAnalysis={subjectAnalysis}
           classAnalysis={classAnalysis}
           studentAnalysis={studentAnalysis}
