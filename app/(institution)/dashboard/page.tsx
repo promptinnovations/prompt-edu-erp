@@ -426,14 +426,14 @@ export default async function DashboardPage() {
             ) : (
               <ul className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
                 {openMarkEntry.map((r) => (
-                  <li key={`${r.examSubjectId}-${r.classId}`}>
+                  <li key={`${r.examSubjectId}-${r.classId}-${r.sectionId ?? ""}`}>
                     <Link
-                      href={`/examinations/${r.examinationId}/marks/${r.examSubjectId}`}
+                      href={`/examinations/${r.examinationId}/marks/${r.examSubjectId}?div=${encodeURIComponent(`${r.classId}|${r.sectionId ?? ""}`)}`}
                       className="flex items-center gap-3 rounded-xl border border-[var(--border-subtle)] p-3 transition-all hover:-translate-y-0.5 hover:shadow-raised"
                       style={{ borderLeft: `4px solid ${r.status === "not_started" ? decorColor(1) : decorColor(0)}` }}
                     >
                       <span className="min-w-0 flex-1">
-                        <span className="block truncate text-sm font-medium text-[var(--foreground)]">{r.subjectName} · {r.className}</span>
+                        <span className="block truncate text-sm font-medium text-[var(--foreground)]">{r.subjectName} · {r.className}{r.sectionName ? ` ${r.sectionName}` : ""}</span>
                         <span className="block truncate text-xs text-zinc-500">{r.examinationName}</span>
                       </span>
                       <span className="shrink-0 rounded-full px-2 py-0.5 text-xs font-medium" style={{ backgroundColor: tint(r.status === "not_started" ? decorColor(1) : decorColor(0), 0.14), color: "var(--foreground)" }}>

@@ -1470,6 +1470,8 @@ export async function getMarkEntryStatus(institutionId: string, authUserId: stri
 export interface OpenMarkEntryRow {
   examinationId: string; examinationName: string;
   classId: string; className: string;
+  /** The division this line is for (null = children with no division). */
+  sectionId: string | null; sectionName: string | null;
   subjectId: string; subjectName: string;
   examSubjectId: string;
   status: "not_started" | "in_progress";
@@ -1504,7 +1506,7 @@ export interface OpenMarkEntryRow {
 export async function getOpenMarkEntryForTeacher(
   institutionId: string, authUserId: string, teacherUserId: string
 ): Promise<OpenMarkEntryRow[]> {
-  const { getTeacherClassScope, scopeIncludesSubjectInClass } = await import("../../services/scope/teacher-scope-service");
+  const { getTeacherClassScope, scopeIncludesSubjectInClass, allowedSectionsForSubjectInClass } = await import("../../services/scope/teacher-scope-service");
   const scope = await getTeacherClassScope(institutionId, authUserId, teacherUserId);
   if (scope.classIds.size === 0) return [];
 
@@ -1513,10 +1515,12 @@ export async function getOpenMarkEntryForTeacher(
     const { rows } = await scoped.query<{
       exam_subject_id: string; examination_id: string; examination_name: string;
       subject_id: string; subject_name: string; class_id: string; class_name: string;
+      section_id: string | null; section_name: string | null;
       roster_count: string; marks_count: string; locked_count: string;
     }>(
       `select es.id as exam_subject_id, es.examination_id, e.name as examination_name,
               es.subject_id, sub.name as subject_name, ec.class_id, cl.name as class_name,
+              se.section_id, sec.name as section_name,
               count(distinct se.student_id) as roster_count,
               count(distinct m.student_id) as marks_count,
               count(distinct m.student_id) filter (where m.entry_status = 'locked') as locked_count
@@ -1530,11 +1534,12 @@ export async function getOpenMarkEntryForTeacher(
               and (ec.section_id is null or se.section_id = ec.section_id) and se.status = 'active'
               and se.academic_year_id = e.academic_year_id
          join students st on st.id = se.student_id and st.status <> 'withdrawn'
+         left join sections sec on sec.id = se.section_id
          left join marks m on m.exam_subject_id = es.id and m.student_id = se.student_id
         where ec.class_id = any($1::uuid[])
           and ${examSubjectAppliesToClassSql("es", "ec.class_id")}
-        group by es.id, es.examination_id, e.name, es.subject_id, sub.name, ec.class_id, cl.name
-        order by cl.name, sub.name`,
+        group by es.id, es.examination_id, e.name, es.subject_id, sub.name, ec.class_id, cl.name, se.section_id, sec.name
+        order by cl.name, sec.name, sub.name`,
       [Array.from(scope.classIds)]
     );
     return rows;
@@ -1543,6 +1548,9 @@ export async function getOpenMarkEntryForTeacher(
   const out: OpenMarkEntryRow[] = [];
   for (const r of rows) {
     if (!scopeIncludesSubjectInClass(scope, r.class_id, r.subject_id)) continue;
+    // Only the divisions this teacher is assigned for this subject (one line per division).
+    const allowed = allowedSectionsForSubjectInClass(scope, r.class_id, r.subject_id);
+    if (!allowed.all && !(r.section_id && allowed.sectionIds.has(r.section_id))) continue;
     const rosterCount = Number(r.roster_count);
     if (rosterCount === 0) continue;
     const marksCount = Number(r.marks_count);
@@ -1551,6 +1559,7 @@ export async function getOpenMarkEntryForTeacher(
     out.push({
       examinationId: r.examination_id, examinationName: r.examination_name,
       classId: r.class_id, className: r.class_name,
+      sectionId: r.section_id, sectionName: r.section_name,
       subjectId: r.subject_id, subjectName: r.subject_name,
       examSubjectId: r.exam_subject_id,
       status: marksCount === 0 ? "not_started" : "in_progress",
