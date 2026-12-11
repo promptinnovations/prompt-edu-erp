@@ -94,6 +94,8 @@ export interface MarkRow {
   student_id: string; student_name: string; admission_number: string;
   roll_number: number | null; gender: string | null; section_name: string | null;
   section_id: string | null;
+  /** 'absent' | 'medical' | 'exempted' when is_absent (null = plain absent). */
+  absence_kind?: string | null;
   /** §"this (subject) should also be class wise, class should be specified
    *  on top" — when one exam_subject's scope spans multiple classes
    *  (several divisions, or several grades via the per-grade subject
@@ -1580,7 +1582,7 @@ export async function getMarksGrid(institutionId: string, authUserId: string, ex
       `select s.id as student_id, s.full_name as student_name, s.admission_number,
               se.roll_number, s.gender, sec.name as section_name, se.section_id,
               c.id as class_id, c.name as class_name, c.stage,
-              m.id as mark_id, m.marks_obtained, coalesce(m.is_absent, false) as is_absent, m.entry_status
+              m.id as mark_id, m.marks_obtained, coalesce(m.is_absent, false) as is_absent, m.absence_kind, m.entry_status
          from exam_subjects es
          join examinations e on e.id = es.examination_id
          join exam_classes ec on ec.examination_id = es.examination_id
@@ -1597,7 +1599,7 @@ export async function getMarksGrid(institutionId: string, authUserId: string, ex
           -- (migration 0056 resolver, same as getMarkEntryStatus()).
           and ${examSubjectAppliesToClassSql("es", "ec.class_id")}
         group by s.id, s.full_name, s.admission_number, se.roll_number, s.gender, sec.name, se.section_id,
-                 c.id, c.name, c.stage, m.id, m.marks_obtained, m.is_absent, m.entry_status`,
+                 c.id, c.name, c.stage, m.id, m.marks_obtained, m.is_absent, m.absence_kind, m.entry_status`,
       [examSubjectId]
     );
     // Division -> roll number order (§users-roles follow-up) -- exam_classes
@@ -1612,6 +1614,8 @@ const markEntrySchema = z.array(
     studentId: z.string().uuid(),
     marksObtained: z.number().nullable(),
     isAbsent: z.boolean().default(false),
+    /** Which kind of "not counted" when isAbsent (blank = plain Absent). */
+    absenceKind: z.enum(["absent", "medical", "exempted"]).nullish(),
   })
 );
 
@@ -1688,13 +1692,13 @@ export async function enterMarks(
     // §Speed: read every existing mark of these students in one query and
     // write the changes in at most three statements (was 2–3 round trips per
     // student). Same rules as before, decided per student below.
-    const { rows: existingRows } = await scoped.query<{ id: string; student_id: string; entry_status: string; marks_obtained: string | null; is_absent: boolean }>(
-      "select id, student_id, entry_status, marks_obtained, is_absent from marks where exam_subject_id = $1 and student_id = any($2::uuid[])",
+    const { rows: existingRows } = await scoped.query<{ id: string; student_id: string; entry_status: string; marks_obtained: string | null; is_absent: boolean; absence_kind: string | null }>(
+      "select id, student_id, entry_status, marks_obtained, is_absent, absence_kind from marks where exam_subject_id = $1 and student_id = any($2::uuid[])",
       [examSubjectId, data.map((e) => e.studentId)]
     );
     const prevBy = new Map(existingRows.map((r) => [r.student_id, r]));
     const deleteIds: string[] = [];
-    const up: { student: string[]; value: (number | null)[]; absent: boolean[] } = { student: [], value: [], absent: [] };
+    const up: { student: string[]; value: (number | null)[]; absent: boolean[]; kind: (string | null)[] } = { student: [], value: [], absent: [], kind: [] };
     const hist: { markId: string[]; old: (number | null)[]; value: (number | null)[]; reason: string[] } = { markId: [], old: [], value: [], reason: [] };
     let updated = 0;
     for (const e of data) {
@@ -1711,8 +1715,9 @@ export async function enterMarks(
       }
       const newValue = e.isAbsent ? null : e.marksObtained ?? null;
       const oldValue = prev?.marks_obtained == null ? null : Number(prev.marks_obtained);
-      if (prev && oldValue === newValue && prev.is_absent === e.isAbsent) continue; // unchanged
-      up.student.push(e.studentId); up.value.push(newValue); up.absent.push(e.isAbsent);
+      const newKind = e.isAbsent ? (e.absenceKind ?? null) : null;
+      if (prev && oldValue === newValue && prev.is_absent === e.isAbsent && (!e.isAbsent || (e.absenceKind ?? prev.absence_kind ?? null) === (prev.absence_kind ?? null))) continue; // unchanged
+      up.student.push(e.studentId); up.value.push(newValue); up.absent.push(e.isAbsent); up.kind.push(newKind);
       if (prev && prev.entry_status !== "draft") {
         hist.markId.push(prev.id); hist.old.push(oldValue); hist.value.push(newValue);
         hist.reason.push(e.isAbsent ? "Edited in mark entry (marked absent)" : "Edited in mark entry");
@@ -1722,13 +1727,14 @@ export async function enterMarks(
     if (deleteIds.length) await scoped.query("delete from marks where id = any($1::uuid[])", [deleteIds]);
     if (up.student.length) {
       await scoped.query(
-        `insert into marks (institution_id, exam_subject_id, student_id, marks_obtained, is_absent, entry_status, entered_by)
-         select $1, $2, x.student_id, x.marks, x.absent, 'draft', $3
-           from unnest($4::uuid[], $5::numeric[], $6::boolean[]) as x(student_id, marks, absent)
+        `insert into marks (institution_id, exam_subject_id, student_id, marks_obtained, is_absent, absence_kind, entry_status, entered_by)
+         select $1, $2, x.student_id, x.marks, x.absent, x.kind, 'draft', $3
+           from unnest($4::uuid[], $5::numeric[], $6::boolean[], $7::text[]) as x(student_id, marks, absent, kind)
          on conflict (institution_id, exam_subject_id, student_id)
          do update set marks_obtained = excluded.marks_obtained, is_absent = excluded.is_absent,
+                        absence_kind = case when excluded.is_absent then coalesce(excluded.absence_kind, marks.absence_kind, 'absent') else null end,
                         entered_by = excluded.entered_by, updated_at = now()`,
-        [institutionId, examSubjectId, userId, up.student, up.value, up.absent]
+        [institutionId, examSubjectId, userId, up.student, up.value, up.absent, up.kind]
       );
     }
     if (hist.markId.length) {

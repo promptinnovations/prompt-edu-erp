@@ -25,7 +25,7 @@ import {
   assertMarkEntryScope, assertDailyAssessmentScope, getScopedMarksGrid, assertStudentsInMarkEntryScope,
 } from "../../services/scope/teacher-scope-service";
 import { getPermissionsForUser } from "../../services/permissions/permission-service";
-import { listExamTypes, createExamination, addExamClass, addExamSubject } from "../../modules/examination/service";
+import { listExamTypes, createExamination, addExamClass, addExamSubject, enterMarks, getMarksGrid } from "../../modules/examination/service";
 
 let institutionId: string;
 let adminAuth: string, adminUserId: string;
@@ -310,5 +310,39 @@ describe("Mark-entry list is limited to the teacher's own class AND division (re
     await expect(assertStudentsInMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPerms, science.id, [studentA2.id])).rejects.toThrow(/own class\/division/);
     await expect(assertStudentsInMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPerms, math.id, [studentBId])).rejects.toThrow(/own class\/division/);
     await expect(assertStudentsInMarkEntryScope(institutionId, adminAuth, adminUserId, adminPerms, math.id, [studentBId])).resolves.toBeUndefined();
+  });
+});
+
+describe("KEMHS-style rules: one class teacher per division, and Medical/Exempted marks", () => {
+  it("refuses a second, different class teacher for the same division; the same person again is fine", async () => {
+    // Scoped Teacher is already class teacher of A1 (beforeAll).
+    await expect(createTeacherAssignment(institutionId, adminAuth, adminUserId, {
+      userId: englishTeacherUserId, classId: classAId, sectionId: sectionA1Id, academicYearId, roleType: "class_teacher",
+    })).rejects.toThrow(/already has a class teacher/);
+    // A different division is still free.
+    await expect(createTeacherAssignment(institutionId, adminAuth, adminUserId, {
+      userId: englishTeacherUserId, classId: classAId, sectionId: sectionA2Id, academicYearId, roleType: "class_teacher",
+    })).resolves.toBeTruthy();
+  });
+
+  it("a mark can be saved as Medical or Exempted; it stays 'absent' for totals and an unmarked absent reads as plain absent", async () => {
+    const year = await getCurrentAcademicYear(institutionId, adminAuth);
+    const examTypes = await listExamTypes(institutionId, adminAuth);
+    const examType = examTypes.find((t) => t.code === "academic_main")!;
+    const exam = await createExamination(institutionId, adminAuth, adminUserId, { examTypeId: examType.id, academicYearId: year!.id, name: "Absence kinds exam" });
+    await addExamClass(institutionId, adminAuth, exam.id, classAId);
+    const math = await addExamSubject(institutionId, adminAuth, adminUserId, { examinationId: exam.id, subjectId: subjectMathId, maxMarks: 50, passMarks: 18 });
+    await enterMarks(institutionId, adminAuth, adminUserId, math.id, [{ studentId: studentAId, marksObtained: null, isAbsent: true, absenceKind: "medical" }]);
+    let row = (await getMarksGrid(institutionId, adminAuth, math.id)).find((r) => r.student_id === studentAId)!;
+    expect(row.is_absent).toBe(true);
+    expect(row.absence_kind).toBe("medical");
+    // Saving absent again without a kind keeps the recorded kind; a present mark clears it.
+    await enterMarks(institutionId, adminAuth, adminUserId, math.id, [{ studentId: studentAId, marksObtained: null, isAbsent: true }]);
+    row = (await getMarksGrid(institutionId, adminAuth, math.id)).find((r) => r.student_id === studentAId)!;
+    expect(row.absence_kind).toBe("medical");
+    await enterMarks(institutionId, adminAuth, adminUserId, math.id, [{ studentId: studentAId, marksObtained: 40, isAbsent: false }]);
+    row = (await getMarksGrid(institutionId, adminAuth, math.id)).find((r) => r.student_id === studentAId)!;
+    expect(row.is_absent).toBe(false);
+    expect(row.absence_kind).toBeNull();
   });
 });

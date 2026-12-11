@@ -1186,6 +1186,18 @@ export async function createTeacherAssignment(
 ): Promise<TeacherAssignmentRecord> {
   const data = createAssignmentSchema.parse(input);
   const run = async (scoped: DbClient) => {
+    // One Class Teacher per division (as in KEMHS): refuse a second, different
+    // person for the same division and year. Only NEW assignments are checked;
+    // existing data is never touched.
+    if (data.roleType === "class_teacher" && data.sectionId) {
+      const { rows: taken } = await scoped.query<{ full_name: string | null }>(
+        `select u.full_name from teacher_assignments ta join users u on u.id = ta.user_id
+          where ta.role_type = 'class_teacher' and ta.class_id = $1 and ta.section_id = $2
+            and ta.academic_year_id = $3 and ta.user_id <> $4 limit 1`,
+        [data.classId, data.sectionId, data.academicYearId, data.userId]
+      );
+      if (taken[0]) throw new Error(`This division already has a class teacher (${taken[0].full_name ?? "another teacher"}). Remove that assignment first.`);
+    }
     const { rows } = await scoped.query<TeacherAssignmentRecord>(
       `insert into teacher_assignments (institution_id, user_id, class_id, section_id, subject_id, academic_year_id, role_type)
        values ($1, $2, $3, $4, $5, $6, $7)

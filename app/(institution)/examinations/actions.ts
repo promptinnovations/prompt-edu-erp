@@ -185,10 +185,12 @@ export async function saveMarksAction(_prevState: { error: string | null; savedA
     const entries = studentIds.map((studentId) => {
       const raw = formData.get(`marks_${studentId}`);
       const isAbsent = formData.get(`absent_${studentId}`) === "on";
+      const kindRaw = String(formData.get(`absencekind_${studentId}`) ?? "");
       return {
         studentId,
         marksObtained: isAbsent || raw === "" || raw === null ? null : Number(raw),
         isAbsent,
+        absenceKind: isAbsent && (kindRaw === "medical" || kindRaw === "exempted" || kindRaw === "absent") ? (kindRaw as "absent" | "medical" | "exempted") : null,
       };
     });
     await enterMarksAndRecompute(ctx.institutionId, ctx.session.authUserId, ctx.userId, examSubjectId, entries, opts);

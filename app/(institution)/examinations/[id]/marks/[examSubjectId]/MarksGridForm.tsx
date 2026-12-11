@@ -13,7 +13,7 @@ export interface GridStudent {
    *  on top" — used to group the grid into per-class sections with their
    *  own header, when this exam_subject's scope spans more than one class. */
   class_id: string; class_name: string | null; stage: string | null; section_name: string | null;
-  mark_id: string | null; marks_obtained: string | null; is_absent: boolean; entry_status: string | null;
+  mark_id: string | null; marks_obtained: string | null; is_absent: boolean; absence_kind?: string | null; entry_status: string | null;
 }
 
 /** "Grade 5 A" style label — stage is left off (it's the institution's own
@@ -255,6 +255,13 @@ export default function MarksGridForm({
                     defaultChecked={s.is_absent}
                     disabled={!teacherCanEdit}
                   />
+                  <select form={gridFormId} name={`absencekind_${s.student_id}`} defaultValue={s.absence_kind ?? "absent"}
+                    disabled={!teacherCanEdit} aria-label={`Kind of absence for ${s.student_name}`}
+                    className="ml-1 rounded-full border px-1 py-0.5 text-[11px] disabled:bg-zinc-100">
+                    <option value="absent">Absent</option>
+                    <option value="medical">Medical</option>
+                    <option value="exempted">Exempted</option>
+                  </select>
                 </td>
                 {ceComponents.map((c) => {
                   const m = ceByKey.get(`${c.id}:${s.student_id}`);
