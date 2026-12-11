@@ -122,7 +122,7 @@ describe("getTeacherClassScope() — resolves teacher_assignments into a usable 
     expect(scopeIncludesSection(scope, classAId, sectionA2Id)).toBe(true);
   });
 
-  it("scopeIncludesSubjectInClass: Mathematics in Class A is authorized (explicit), Science is authorized via class-teacher fallback (no dedicated teacher), English is not (dedicated to someone else)", async () => {
+  it("scopeIncludesSubjectInClass: Mathematics in Class A is authorized (explicit), Science is authorized via class-teacher fallback (no dedicated teacher), English too (class teacher gets every subject of their class)", async () => {
     const scope = await getTeacherClassScope(institutionId, teacherAuth, teacherUserId);
     expect(scopeIncludesSubjectInClass(scope, classAId, subjectMathId)).toBe(true);
     // §"if subject teacher is not available, give mark entry power to class
@@ -132,10 +132,15 @@ describe("getTeacherClassScope() — resolves teacher_assignments into a usable 
     // already holds an explicit (Math-only) subject_teacher row elsewhere
     // in the same class.
     expect(scopeIncludesSubjectInClass(scope, classAId, subjectScienceId)).toBe(true);
-    // English in Class A DOES have a dedicated subject_teacher (English
-    // Teacher, seeded in beforeAll) -- the fallback must never override
-    // someone else's exclusive assignment.
-    expect(scopeIncludesSubjectInClass(scope, classAId, subjectEnglishId)).toBe(false);
+    // English in Class A has its own dedicated subject teacher, but the
+    // CLASS TEACHER of Class A may still enter marks for every subject of
+    // their class, so this stays true.
+    expect(scopeIncludesSubjectInClass(scope, classAId, subjectEnglishId)).toBe(true);
+    // The English Teacher (subject-only, not a class teacher) gets English
+    // in Class A and nothing else.
+    const englishScope = await getTeacherClassScope(institutionId, englishTeacherAuth, englishTeacherUserId);
+    expect(scopeIncludesSubjectInClass(englishScope, classAId, subjectEnglishId)).toBe(true);
+    expect(scopeIncludesSubjectInClass(englishScope, classAId, subjectMathId)).toBe(false);
     expect(scopeIncludesSubjectInClass(scope, classBId, subjectMathId)).toBe(false);
   });
 
@@ -231,11 +236,16 @@ describe("§CS.2 \"teachers should have mark entry to their respective class onl
       assertMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPermissions, scienceExamSubject.id)
     ).resolves.toBeUndefined();
 
-    // Not authorized: English in Class A is dedicated to English Teacher
-    // (seeded in beforeAll) -- the fallback never overrides someone else's
-    // exclusive assignment.
+    // Also authorized for English: this teacher is the CLASS TEACHER of
+    // Class A, who may enter marks for every subject of their class.
     await expect(
       assertMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPermissions, englishExamSubject.id)
+    ).resolves.toBeUndefined();
+
+    // Not authorized: the English Teacher teaches only English, so Maths is refused.
+    const englishPermissions = await getPermissionsForUser(englishTeacherAuth, englishTeacherUserId, institutionId);
+    await expect(
+      assertMarkEntryScope(institutionId, englishTeacherAuth, englishTeacherUserId, englishPermissions, mathExamSubject.id)
     ).rejects.toThrow(/only enter marks for a class\/subject/);
 
     // marks.approve (management/admin) bypasses the scope check entirely --
@@ -259,11 +269,10 @@ describe("§CS.2 \"teachers should have mark entry to their respective class onl
       assertDailyAssessmentScope(institutionId, teacherAuth, teacherUserId, teacherPermissions, classAId, subjectScienceId)
     ).resolves.toBeUndefined();
 
-    // English in Class A is dedicated to English Teacher -- never
-    // overridden by the fallback.
+    // English too: class teachers cover every subject of their class.
     await expect(
       assertDailyAssessmentScope(institutionId, teacherAuth, teacherUserId, teacherPermissions, classAId, subjectEnglishId)
-    ).rejects.toThrow(/only manage daily assessments/);
+    ).resolves.toBeUndefined();
 
     // Class B: the teacher has no assignment there at all, math or otherwise.
     await expect(

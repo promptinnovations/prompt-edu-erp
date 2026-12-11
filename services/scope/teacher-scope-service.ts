@@ -183,10 +183,10 @@ export function scopeIncludesSubjectInClass(scope: TeacherClassScope, classId: s
   } else if (allowedSubjects.has(subjectId)) {
     return true;
   }
-  if (scope.classIdsAsClassTeacher.has(classId)) {
-    const dedicated = scope.dedicatedSubjectsByClass.get(classId);
-    if (!dedicated || !dedicated.has(subjectId)) return true;
-  }
+  // The CLASS TEACHER of a class may enter marks for EVERY subject of that
+  // class (their own division(s) only -- see allowedSectionsForSubjectInClass),
+  // whether or not another teacher is assigned to teach the subject.
+  if (scope.classIdsAsClassTeacher.has(classId)) return true;
   return false;
 }
 
@@ -206,10 +206,8 @@ export function allowedSectionsForSubjectInClass(
   const rowsInClass = scope.assignments.filter((a) => a.classId === classId);
   if (!rowsInClass.some((a) => a.subjectId)) add(rowsInClass);
   else add(rowsInClass.filter((a) => a.subjectId === subjectId));
-  if (scope.classIdsAsClassTeacher.has(classId)) {
-    const dedicated = scope.dedicatedSubjectsByClass.get(classId);
-    if (!dedicated || !dedicated.has(subjectId)) add(rowsInClass.filter((a) => a.roleType === "class_teacher"));
-  }
+  // Class teacher: every subject, in the division(s) they are class teacher of.
+  add(rowsInClass.filter((a) => a.roleType === "class_teacher"));
   return out;
 }
 
