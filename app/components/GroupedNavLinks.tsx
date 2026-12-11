@@ -198,7 +198,7 @@ export default function GroupedNavLinks({ items, institutionCode }: { items: Nav
       {visible.map((entry, i) => {
         if (entry.kind === "heading") {
           return (
-            <div key={`h:${entry.label}`} className={`${i === 0 ? "" : "mt-3"} px-3 pb-1 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-[var(--sidebar-active-text)] opacity-75`}>
+            <div key={`h:${entry.label}`} className={`${i === 0 ? "" : "mt-3"} px-3 pb-1 text-[10.5px] font-semibold uppercase tracking-[0.1em] text-[var(--sidebar-text-muted)]`}>
               {entry.label}
             </div>
           );

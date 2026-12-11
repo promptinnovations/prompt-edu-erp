@@ -105,6 +105,22 @@ export interface PaletteSystem {
 // Generated from the brand-kit tokens — keep the two in step.
 export const THEME_PALETTES: ThemePalette[] = [
   {
+    // KEMHS Academic System look: clean white cards on a pale cool-grey
+    // page, royal-blue accents, light-blue active menu item.
+    id: "kemhs-blue",
+    label: "KEMHS Blue",
+    swatch: ["#ffffff", "#1d4ed8", "#f59e0b"],
+    vars: { background: "#f8fafc", foreground: "#0f172a", heading: "#0f172a", surface: "#ffffff", surfaceMuted: "#f8fafc", borderSubtle: "#e2e8f0", brand: "#1d4ed8", brandHover: "#1e40af", brandFrom: "#2563eb", brandVia: "#1d4ed8", brandTo: "#1e40af", accentTeal: "#b45309", accentTealHover: "#92400e", sidebarBg: "#ffffff", sidebarBg2: "#ffffff", sidebarActive: "#eff4ff", sidebarBorder: "#e2e8f0", sidebarText: "#334155", sidebarTextMuted: "#64748b", sidebarIcon: "#64748b", sidebarStrong: "#0f172a", sidebarActiveText: "#1d4ed8" },
+    system: {
+      brand: { "50": "#eff4ff", "100": "#dbe6fe", "200": "#bfd3fe", "300": "#93b4fd", "400": "#6090fa", "500": "#3b6df3", "600": "#1d4ed8", "700": "#1e40af", "800": "#1e3a8a", "900": "#172a5e", "950": "#0f1b40" },
+      neutral: { "50": "#f8fafc", "100": "#f1f5f9", "200": "#e8edf3", "300": "#e2e8f0", "400": "#94a3b8" },
+      text: { muted: "#5b6b82", body: "#334155", ink: "#0f172a" },
+      accent: { "50": "#fffbeb", "100": "#fef3c7", "200": "#fde68a", "300": "#fcd34d", "400": "#f59e0b", "500": "#d97706", "600": "#b45309", "700": "#92400e", "800": "#78350f", "900": "#5f2a0c" },
+      chart: ["#1d4ed8", "#f59e0b", "#16a34a", "#7c3aed", "#db2777", "#0891b2", "#ea580c", "#475569"],
+      shadowRgb: "15, 23, 42",
+    },
+  },
+  {
     // Brand kit option 02.
     id: "scholar-teal",
     label: "Scholar Teal",
@@ -228,7 +244,7 @@ export const THEME_PALETTES: ThemePalette[] = [
 
 // The default look (migration 0069 stores the same value as the platform
 // default and returns every institution to it).
-export const DEFAULT_PALETTE_ID = "scholar-teal";
+export const DEFAULT_PALETTE_ID = "kemhs-blue";
 export const PALETTE_IDS = THEME_PALETTES.map((p) => p.id);
 
 export function getPalette(id: string | null | undefined): ThemePalette {

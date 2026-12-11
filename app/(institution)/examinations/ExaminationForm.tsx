@@ -4,6 +4,26 @@ import { useActionState, useMemo, useState } from "react";
 import { createExaminationAction } from "./actions";
 import { currentMonthIST } from "../../../services/datetime/ist";
 
+/** KEMHS-style "create from template": picking one only pre-fills the Name
+ *  (and the closest matching Exam type, if the institution has one). It
+ *  writes nothing by itself — the exam is created by the normal Create button. */
+const EXAM_TEMPLATES: Array<{ label: string; hint: string }> = [
+  { label: "Monthly Test", hint: "monthly" },
+  { label: "Mid Term 1", hint: "mid" },
+  { label: "Mid Term 2", hint: "mid" },
+  { label: "Term 1", hint: "term" },
+  { label: "Term 2", hint: "term" },
+  { label: "Term 3", hint: "term" },
+  { label: "Series Test 1", hint: "series" },
+  { label: "Series Test 2", hint: "series" },
+  { label: "Series Test 3", hint: "series" },
+  { label: "Pre Model", hint: "model" },
+  { label: "Model", hint: "model" },
+  { label: "Madrasa Term 1", hint: "term" },
+  { label: "Madrasa Term 2", hint: "term" },
+  { label: "Madrasa Term 3", hint: "term" },
+];
+
 interface ExamTypeOption { id: string; name: string; category: string | null; periodicity: string | null; is_daily_assessment: boolean }
 
 /** §418 "for concerned institution an option for choosing between Academic/
@@ -24,6 +44,9 @@ export default function ExaminationForm({
   const [state, formAction, pending] = useActionState<{ error: string | null }, FormData>(createExaminationAction, { error: null });
   const [track, setTrack] = useState<"" | "academic" | "islamic">("");
   const [examTypeId, setExamTypeId] = useState("");
+  const [name, setName] = useState("");
+  const [typeKey, setTypeKey] = useState(0);
+  const [yearId, setYearId] = useState(academicYears.find((y) => y.is_current)?.id ?? academicYears[0]?.id ?? "");
 
   const visibleExamTypes = useMemo(() => {
     if (!track) return examTypes;
@@ -64,11 +87,31 @@ export default function ExaminationForm({
         </div>
       ) : null}
       <div>
+        <label className="mb-1 block text-xs text-zinc-500">Start from template</label>
+        <select
+          defaultValue=""
+          onChange={(e) => {
+            const t = EXAM_TEMPLATES.find((x) => x.label === e.target.value);
+            if (!t) return;
+            const yr = academicYears.find((y) => y.id === yearId)?.name;
+            setName(yr ? `${t.label} ${yr}` : t.label);
+            const isMadrasa = t.label.startsWith("Madrasa");
+            const match = visibleExamTypes.find((x) => !x.is_daily_assessment && x.name.toLowerCase().includes(t.hint) && (isMadrasa ? (x.category ?? "").toLowerCase() === "islamic" || x.name.toLowerCase().includes("madrasa") : true));
+            if (match) { setExamTypeId(match.id); setTypeKey((k) => k + 1); }
+          }}
+          className="rounded-lg border px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400"
+        >
+          <option value="">Blank exam</option>
+          {EXAM_TEMPLATES.map((t) => <option key={t.label} value={t.label}>{t.label}</option>)}
+        </select>
+      </div>
+      <div>
         <label className="mb-1 block text-xs text-zinc-500">Exam type</label>
         <select
+          key={typeKey}
           name="examTypeId"
           required
-          defaultValue=""
+          defaultValue={examTypeId}
           onChange={(e) => setExamTypeId(e.target.value)}
           className="rounded-lg border px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400"
         >
@@ -85,7 +128,7 @@ export default function ExaminationForm({
       </div>
       <div>
         <label className="mb-1 block text-xs text-zinc-500">Academic year</label>
-        <select name="academicYearId" required defaultValue={academicYears.find((y) => y.is_current)?.id} className="rounded-lg border px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400">
+        <select name="academicYearId" required value={yearId} onChange={(e) => setYearId(e.target.value)} className="rounded-lg border px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400">
           {academicYears.map((y) => (
             <option key={y.id} value={y.id}>{y.name}</option>
           ))}
@@ -112,7 +155,7 @@ export default function ExaminationForm({
       ) : (
         <div>
           <label className="mb-1 block text-xs text-zinc-500">Name</label>
-          <input autoComplete="off" name="name" required placeholder="e.g. Term 1 Academic Main Exam" className="rounded-full border px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400" />
+          <input autoComplete="off" name="name" required value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Term 1 Academic Main Exam" className="rounded-full border px-3 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-indigo-400 focus:border-indigo-400" />
         </div>
       )}
       <button type="submit" disabled={pending || visibleExamTypes.length === 0} className="rounded-full bg-[var(--brand)] px-3 py-1.5 text-sm text-white hover:bg-[var(--brand-hover)] disabled:opacity-50">
