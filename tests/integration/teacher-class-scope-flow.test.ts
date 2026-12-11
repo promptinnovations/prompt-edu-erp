@@ -22,7 +22,7 @@ import { createStudent, enrollStudent, listStudentsForAdmin } from "../../module
 import { createTeacherAssignment } from "../../modules/staff/service";
 import {
   getTeacherClassScope, scopeIncludesSection, scopeIncludesSubjectInClass,
-  assertMarkEntryScope, assertDailyAssessmentScope,
+  assertMarkEntryScope, assertDailyAssessmentScope, getScopedMarksGrid, assertStudentsInMarkEntryScope,
 } from "../../services/scope/teacher-scope-service";
 import { getPermissionsForUser } from "../../services/permissions/permission-service";
 import { listExamTypes, createExamination, addExamClass, addExamSubject } from "../../modules/examination/service";
@@ -269,5 +269,37 @@ describe("§CS.2 \"teachers should have mark entry to their respective class onl
     await expect(
       assertDailyAssessmentScope(institutionId, teacherAuth, teacherUserId, teacherPermissions, classBId, subjectMathId)
     ).rejects.toThrow(/only manage daily assessments/);
+  });
+});
+
+describe("Mark-entry list is limited to the teacher's own class AND division (read/permission only, no stored data changes)", () => {
+  it("Maths (whole class A) shows A1+A2 but never Class B; Science (class-teacher fallback, section A1 only) shows A1 only; admin sees everyone", async () => {
+    const year = await getCurrentAcademicYear(institutionId, adminAuth);
+    const examTypes = await listExamTypes(institutionId, adminAuth);
+    const examType = examTypes.find((t) => t.code === "academic_main")!;
+    const exam = await createExamination(institutionId, adminAuth, adminUserId, {
+      examTypeId: examType.id, academicYearId: year!.id, name: "Division scope exam",
+    });
+    await addExamClass(institutionId, adminAuth, exam.id, classAId);
+    await addExamClass(institutionId, adminAuth, exam.id, classBId);
+    const math = await addExamSubject(institutionId, adminAuth, adminUserId, { examinationId: exam.id, subjectId: subjectMathId, maxMarks: 100, passMarks: 35 });
+    const science = await addExamSubject(institutionId, adminAuth, adminUserId, { examinationId: exam.id, subjectId: subjectScienceId, maxMarks: 100, passMarks: 35 });
+
+    const studentA2 = await createStudent(institutionId, adminAuth, adminUserId, { admissionNumber: "A-002", fullName: "Student In Class A2" });
+    await enrollStudent(institutionId, adminAuth, adminUserId, { studentId: studentA2.id, academicYearId, classId: classAId, sectionId: sectionA2Id });
+
+    const teacherPerms = await getPermissionsForUser(teacherAuth, teacherUserId, institutionId);
+    const adminPerms = await getPermissionsForUser(adminAuth, adminUserId, institutionId);
+    const ids = async (auth: string, uid: string, perms: Set<string>, es: string) =>
+      (await getScopedMarksGrid(institutionId, auth, uid, perms, es)).map((r) => r.student_id).sort();
+
+    expect(await ids(teacherAuth, teacherUserId, teacherPerms, math.id)).toEqual([studentAId, studentA2.id].sort());
+    expect(await ids(teacherAuth, teacherUserId, teacherPerms, science.id)).toEqual([studentAId]);
+    expect(await ids(adminAuth, adminUserId, adminPerms, math.id)).toEqual([studentAId, studentA2.id, studentBId].sort());
+
+    await expect(assertStudentsInMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPerms, science.id, [studentAId])).resolves.toBeUndefined();
+    await expect(assertStudentsInMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPerms, science.id, [studentA2.id])).rejects.toThrow(/own class\/division/);
+    await expect(assertStudentsInMarkEntryScope(institutionId, teacherAuth, teacherUserId, teacherPerms, math.id, [studentBId])).rejects.toThrow(/own class\/division/);
+    await expect(assertStudentsInMarkEntryScope(institutionId, adminAuth, adminUserId, adminPerms, math.id, [studentBId])).resolves.toBeUndefined();
   });
 });

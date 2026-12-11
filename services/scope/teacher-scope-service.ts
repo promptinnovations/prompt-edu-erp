@@ -26,7 +26,7 @@
  */
 import { getDbClient } from "../db/client";
 import { can } from "../permissions/permission-service";
-import { getExamSubjectRef, getExamSubjectClassIds } from "../../modules/examination/service";
+import { getExamSubjectRef, getExamSubjectClassIds, getMarksGrid, type MarkRow } from "../../modules/examination/service";
 
 export interface TeacherClassScope {
   /** Every class this teacher has at least one assignment in (as class
@@ -52,6 +52,10 @@ export interface TeacherClassScope {
    *  teacher is a class_teacher of (classIdsAsClassTeacher), since that's
    *  the only place the fallback below ever consults it. */
   dedicatedSubjectsByClass: Map<string, Set<string>>;
+  /** Every current-year assignment row as stored (class, section or null =
+   *  whole class, subject or null = no subject restriction). Lets mark entry
+   *  narrow a teacher to their own DIVISIONS, not just their class. */
+  assignments: { classId: string; sectionId: string | null; subjectId: string | null; roleType: string }[];
 }
 
 const EMPTY_SCOPE: TeacherClassScope = {
@@ -61,6 +65,7 @@ const EMPTY_SCOPE: TeacherClassScope = {
   subjectIdsByClass: new Map(),
   classIdsAsClassTeacher: new Set(),
   dedicatedSubjectsByClass: new Map(),
+  assignments: [],
 };
 
 /** Resolves `teacherUserId`'s (a `users.id`, NOT an auth_user_id — matches
@@ -86,6 +91,7 @@ export async function getTeacherClassScope(
     const classIdsWithAllSections = new Set<string>();
     const subjectIdsByClass = new Map<string, Set<string>>();
     const classIdsAsClassTeacher = new Set<string>();
+    const assignments = rows.map((r) => ({ classId: r.class_id, sectionId: r.section_id, subjectId: r.subject_id, roleType: r.role_type }));
 
     for (const r of rows) {
       classIds.add(r.class_id);
@@ -127,7 +133,7 @@ export async function getTeacherClassScope(
       }
     }
 
-    return { classIds, sectionIds, classIdsWithAllSections, subjectIdsByClass, classIdsAsClassTeacher, dedicatedSubjectsByClass };
+    return { classIds, sectionIds, classIdsWithAllSections, subjectIdsByClass, classIdsAsClassTeacher, dedicatedSubjectsByClass, assignments };
   });
 }
 
@@ -184,6 +190,61 @@ export function scopeIncludesSubjectInClass(scope: TeacherClassScope, classId: s
   return false;
 }
 
+
+/** Which DIVISIONS of `classId` this teacher may enter `subjectId` marks for.
+ *  Same subject rules as scopeIncludesSubjectInClass() (so the two never
+ *  disagree about the class), plus the division each assignment names:
+ *  a Maths teacher assigned to 10-C only gets 10-C; an assignment with no
+ *  division (section_id null) covers every division of that class. */
+export function allowedSectionsForSubjectInClass(
+  scope: TeacherClassScope, classId: string, subjectId: string
+): { all: boolean; sectionIds: Set<string> } {
+  const out = { all: false, sectionIds: new Set<string>() };
+  const add = (rows: TeacherClassScope["assignments"]) => {
+    for (const r of rows) { if (!r.sectionId) out.all = true; else out.sectionIds.add(r.sectionId); }
+  };
+  const rowsInClass = scope.assignments.filter((a) => a.classId === classId);
+  if (!rowsInClass.some((a) => a.subjectId)) add(rowsInClass);
+  else add(rowsInClass.filter((a) => a.subjectId === subjectId));
+  if (scope.classIdsAsClassTeacher.has(classId)) {
+    const dedicated = scope.dedicatedSubjectsByClass.get(classId);
+    if (!dedicated || !dedicated.has(subjectId)) add(rowsInClass.filter((a) => a.roleType === "class_teacher"));
+  }
+  return out;
+}
+
+/** The marks-entry list for ONE exam subject, narrowed to the students this
+ *  teacher is allowed to enter marks for (their own class AND division).
+ *  Admins (marks.approve) get the full list, unchanged. Display/permission
+ *  only: nothing stored is touched, so old exams and results are unaffected. */
+export async function getScopedMarksGrid(
+  institutionId: string, authUserId: string, userId: string, permissions: Set<string>, examSubjectId: string
+): Promise<MarkRow[]> {
+  const grid = await getMarksGrid(institutionId, authUserId, examSubjectId);
+  if (can(permissions, "marks.approve")) return grid;
+  const ref = await getExamSubjectRef(institutionId, authUserId, examSubjectId);
+  if (!ref) return [];
+  const scope = await getTeacherClassScope(institutionId, authUserId, userId);
+  const cache = new Map<string, ReturnType<typeof allowedSectionsForSubjectInClass>>();
+  return grid.filter((r) => {
+    let a = cache.get(r.class_id);
+    if (!a) { a = allowedSectionsForSubjectInClass(scope, r.class_id, ref.subjectId); cache.set(r.class_id, a); }
+    return a.all || (r.section_id !== null && a.sectionIds.has(r.section_id));
+  });
+}
+
+/** Server-side guard for saves: every student in the request must be on this
+ *  teacher's own list, so a hand-made request can't write another division's
+ *  marks. */
+export async function assertStudentsInMarkEntryScope(
+  institutionId: string, authUserId: string, userId: string, permissions: Set<string>, examSubjectId: string, studentIds: string[]
+): Promise<void> {
+  if (can(permissions, "marks.approve")) return;
+  const allowed = new Set((await getScopedMarksGrid(institutionId, authUserId, userId, permissions, examSubjectId)).map((r) => r.student_id));
+  if (studentIds.some((id) => !allowed.has(id))) {
+    throw new Error("You can only enter marks for the students of your own class/division.");
+  }
+}
 
 /** §CS.2 "teachers should have mark entry to their respective class
  *  only" -- the marks-entry PAGE (app/(institution)/examinations/[id]/

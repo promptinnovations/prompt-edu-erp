@@ -93,6 +93,7 @@ export function examSubjectAppliesToClassSql(es: string, classExpr: string): str
 export interface MarkRow {
   student_id: string; student_name: string; admission_number: string;
   roll_number: number | null; gender: string | null; section_name: string | null;
+  section_id: string | null;
   /** §"this (subject) should also be class wise, class should be specified
    *  on top" — when one exam_subject's scope spans multiple classes
    *  (several divisions, or several grades via the per-grade subject
@@ -1568,7 +1569,7 @@ export async function getMarksGrid(institutionId: string, authUserId: string, ex
     // left-joined with any existing mark for this exam_subject (draft grid).
     const { rows } = await scoped.query<MarkRow>(
       `select s.id as student_id, s.full_name as student_name, s.admission_number,
-              se.roll_number, s.gender, sec.name as section_name,
+              se.roll_number, s.gender, sec.name as section_name, se.section_id,
               c.id as class_id, c.name as class_name, c.stage,
               m.id as mark_id, m.marks_obtained, coalesce(m.is_absent, false) as is_absent, m.entry_status
          from exam_subjects es
@@ -1586,7 +1587,7 @@ export async function getMarksGrid(institutionId: string, authUserId: string, ex
           -- Only students of grades this subject is set for in this exam
           -- (migration 0056 resolver, same as getMarkEntryStatus()).
           and ${examSubjectAppliesToClassSql("es", "ec.class_id")}
-        group by s.id, s.full_name, s.admission_number, se.roll_number, s.gender, sec.name,
+        group by s.id, s.full_name, s.admission_number, se.roll_number, s.gender, sec.name, se.section_id,
                  c.id, c.name, c.stage, m.id, m.marks_obtained, m.is_absent, m.entry_status`,
       [examSubjectId]
     );
@@ -1788,6 +1789,15 @@ async function deleteMarkAndReturnSubject(institutionId: string, authUserId: str
 
 /** §CS.4 -- same live-recompute rationale as enterMarksAndRecompute() above,
  *  for the "Remove" action. */
+/** Which student a saved mark belongs to (used to check a delete is within the teacher's own list). */
+export async function getMarkStudentId(institutionId: string, authUserId: string, markId: string): Promise<string | null> {
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const { rows } = await scoped.query<{ student_id: string }>("select student_id from marks where id = $1", [markId]);
+    return rows[0]?.student_id ?? null;
+  });
+}
+
 export async function deleteMarkAndRecompute(institutionId: string, authUserId: string, userId: string, markId: string): Promise<void> {
   const examSubjectId = await deleteMarkAndReturnSubject(institutionId, authUserId, userId, markId);
   try {

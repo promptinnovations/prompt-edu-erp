@@ -2,9 +2,9 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import { requireRequestContext } from "../../../../../../services/request-context";
 import { can } from "../../../../../../services/permissions/permission-service";
-import { getExamination, listExamSubjects, getMarksGrid, getCeMarksGrid, getGradeBands } from "../../../../../../modules/examination/service";
+import { getExamination, listExamSubjects, getCeMarksGrid, getGradeBands } from "../../../../../../modules/examination/service";
 import { listSubjects } from "../../../../../../modules/academic/service";
-import { assertMarkEntryScope } from "../../../../../../services/scope/teacher-scope-service";
+import { assertMarkEntryScope, getScopedMarksGrid } from "../../../../../../services/scope/teacher-scope-service";
 import { formatMarks } from "../../../../../../services/format/marks";
 import MarksGridForm from "./MarksGridForm";
 
@@ -40,7 +40,7 @@ export default async function MarksEntryPage({
   }
 
   const [grid, ce, gradeBands] = await Promise.all([
-    getMarksGrid(institutionId, authUserId, examSubjectId),
+    getScopedMarksGrid(institutionId, authUserId, ctx.userId, ctx.permissions, examSubjectId),
     getCeMarksGrid(institutionId, authUserId, examSubjectId),
     examination.grade_scale_id ? getGradeBands(institutionId, authUserId, examination.grade_scale_id) : Promise.resolve([]),
   ]);

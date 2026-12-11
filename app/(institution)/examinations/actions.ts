@@ -6,12 +6,12 @@ import { can, requirePermission } from "../../../services/permissions/permission
 import {
   createExamination, updateExamination, deleteExamination,
   addExamSubject, addExamClass, removeExamClass, removeExamSubject, saveExamScopePlan,
-  enterMarksAndRecompute, deleteMarkAndRecompute, correctMark,
+  enterMarksAndRecompute, deleteMarkAndRecompute, getMarkStudentId, correctMark,
   createDailyAssessment, enterDailyAssessmentMarks, updateDailyAssessment, deleteDailyAssessment, getDailyAssessment,
   enterCeMarksAndRecompute, setCeComponents, setInstitutionCeDefaults,
   publishExamination, unpublishExamination, closeMarkEntry, reopenMarkEntry, finalizeExamination,
 } from "../../../modules/examination/service";
-import { assertMarkEntryScope, assertDailyAssessmentScope } from "../../../services/scope/teacher-scope-service";
+import { assertMarkEntryScope, assertDailyAssessmentScope, assertStudentsInMarkEntryScope } from "../../../services/scope/teacher-scope-service";
 
 export async function createExaminationAction(_prevState: { error: string | null }, formData: FormData) {
   const ctx = await requireRequestContext();
@@ -181,6 +181,7 @@ export async function saveMarksAction(_prevState: { error: string | null; savedA
     await assertMarkEntryScope(ctx.institutionId, ctx.session.authUserId, ctx.userId, ctx.permissions, examSubjectId);
     const opts = { allowWhenClosed: isMarksAdmin };
     const studentIds = formData.getAll("studentId").map(String);
+    await assertStudentsInMarkEntryScope(ctx.institutionId, ctx.session.authUserId, ctx.userId, ctx.permissions, examSubjectId, studentIds);
     const entries = studentIds.map((studentId) => {
       const raw = formData.get(`marks_${studentId}`);
       const isAbsent = formData.get(`absent_${studentId}`) === "on";
@@ -377,6 +378,8 @@ export async function deleteMarkAction(_prevState: { error: string | null }, for
   try {
     requirePermission(ctx.permissions, "marks.enter");
     await assertMarkEntryScope(ctx.institutionId, ctx.session.authUserId, ctx.userId, ctx.permissions, examSubjectId);
+    const markStudentId = await getMarkStudentId(ctx.institutionId, ctx.session.authUserId, String(formData.get("markId") ?? ""));
+    if (markStudentId) await assertStudentsInMarkEntryScope(ctx.institutionId, ctx.session.authUserId, ctx.userId, ctx.permissions, examSubjectId, [markStudentId]);
     await deleteMarkAndRecompute(ctx.institutionId, ctx.session.authUserId, ctx.userId, String(formData.get("markId") ?? ""));
     revalidatePath(`/examinations/${examinationId}/marks/${examSubjectId}`);
     return { error: null };
