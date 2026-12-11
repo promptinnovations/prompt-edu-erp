@@ -1,3 +1,4 @@
+import { cache } from "react";
 /**
  * PROMPT EDU ERP — ModuleService (§I "module configuration", §W Super Admin
  * per-institution controls). `modules` (the platform-wide catalog) and
@@ -112,7 +113,7 @@ export async function setInstitutionModuleEnabled(
 }
 
 /** Institution-scoped: the set of module codes currently enabled for this institution (core modules always included). */
-export async function getEnabledModuleCodes(institutionId: string, authUserId: string): Promise<Set<string>> {
+async function getEnabledModuleCodesUncached(institutionId: string, authUserId: string): Promise<Set<string>> {
   const db = await getDbClient();
   return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
     const { rows } = await scoped.query<{ code: string; is_core: boolean; is_enabled: boolean | null }>(
@@ -129,6 +130,9 @@ export async function getEnabledModuleCodes(institutionId: string, authUserId: s
     return enabled;
   });
 }
+
+/** §Perf: memoised per request (layout + page both ask). */
+export const getEnabledModuleCodes = cache(getEnabledModuleCodesUncached);
 
 /** Page-level guard for optional-module pages (§Z-style defense in depth, mirroring
  *  resolveInstitutionBlockedReason's pattern) — throws a recognizable error the page

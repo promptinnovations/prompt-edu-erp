@@ -44,15 +44,25 @@ export default async function StaffDetailPage({
   const ctx = await requireRequestContext();
   const institutionId = ctx.institutionId!;
   const authUserId = ctx.session.authUserId;
-  await requireModuleEnabledOrRedirect(institutionId, authUserId, "staff");
-
-  const profile = await getStaffProfile(institutionId, authUserId, id);
+  // §Perf: independent reads run together instead of one after another.
+  const [, profile] = await Promise.all([
+    requireModuleEnabledOrRedirect(institutionId, authUserId, "staff"),
+    getStaffProfile(institutionId, authUserId, id),
+  ]);
   if (!profile) notFound(); // RLS already guarantees this is null for another institution's id (§E.3)
 
-  const assignments = await listAssignmentsForTeacher(institutionId, authUserId, profile.user_id);
-  const isTeacher = assignments.length > 0;
-  const kudos = await listKudosForStaff(institutionId, authUserId, profile.id);
   const canManage = can(ctx.permissions, "staff.edit");
+  const isOwnProfileEarly = profile.user_id === ctx.userId;
+  const canViewDetailEarly = canManage || isOwnProfileEarly || can(ctx.permissions, "staff.observation.manage_section");
+  const [assignments, kudos, criteria, observations, examinations, trend] = await Promise.all([
+    listAssignmentsForTeacher(institutionId, authUserId, profile.user_id),
+    listKudosForStaff(institutionId, authUserId, profile.id),
+    canViewDetailEarly ? listObservationCriteria(institutionId, authUserId) : Promise.resolve([]),
+    canViewDetailEarly ? listTeacherObservations(institutionId, authUserId, profile.id) : Promise.resolve([]),
+    canViewDetailEarly ? listExaminations(institutionId, authUserId) : Promise.resolve([]),
+    canViewDetailEarly ? getTeacherPerformanceTrend(institutionId, authUserId, profile.user_id) : Promise.resolve([]),
+  ]);
+  const isTeacher = assignments.length > 0;
   // §Staff-profile-self-service follow-up: a staff member editing their OWN
   // record (never trusted from the client -- see assertStaffSelfOrEditAccess
   // in actions.ts, which re-derives this server-side on every submit) can
@@ -186,20 +196,10 @@ export default async function StaffDetailPage({
     );
   }
 
-  const [criteria, observations, examinations] = canViewTeacherDetail
-    ? await Promise.all([
-        listObservationCriteria(institutionId, authUserId),
-        listTeacherObservations(institutionId, authUserId, profile.id),
-        listExaminations(institutionId, authUserId),
-      ])
-    : [[], [], []];
   const selectedExamId = examId || examinations[0]?.id || null;
-  const [report, trend] = canViewTeacherDetail
-    ? await Promise.all([
-        selectedExamId ? getTeacherExamReport(institutionId, authUserId, profile.user_id, selectedExamId) : Promise.resolve(null),
-        getTeacherPerformanceTrend(institutionId, authUserId, profile.user_id),
-      ])
-    : [null, []];
+  const report = canViewTeacherDetail && selectedExamId
+    ? await getTeacherExamReport(institutionId, authUserId, profile.user_id, selectedExamId)
+    : null;
 
   const canRecordObservation = can(ctx.permissions, "staff.observation.manage") || can(ctx.permissions, "staff.observation.manage_section");
   const canManageRubric = can(ctx.permissions, "staff.observation.manage");

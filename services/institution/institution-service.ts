@@ -1,3 +1,4 @@
+import { cache } from "react";
 /**
  * PROMPT EDU ERP — Institution-level settings reads (§I "module configuration")
  * and self-service branding: logo (§263) and, since migration 0040, a
@@ -63,7 +64,7 @@ export interface InstitutionSummary {
 
 export type ExamSeatingGenderRule = "hard" | "best_effort";
 
-export async function getInstitution(institutionId: string, authUserId: string): Promise<InstitutionSummary | null> {
+async function getInstitutionUncached(institutionId: string, authUserId: string): Promise<InstitutionSummary | null> {
   const db = await getDbClient();
   return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
     const { rows } = await scoped.query<{
@@ -92,6 +93,9 @@ export async function getInstitution(institutionId: string, authUserId: string):
     };
   });
 }
+
+/** §Perf: memoised per request (layout + page + components all ask for it). */
+export const getInstitution = cache(getInstitutionUncached);
 
 const updateExamSeatingGenderRuleSchema = z.object({
   examSeatingGenderRule: z.enum(["hard", "best_effort"]),

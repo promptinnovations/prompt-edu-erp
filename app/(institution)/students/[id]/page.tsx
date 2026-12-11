@@ -66,7 +66,22 @@ export default async function StudentDetailPage({
   const institutionId = ctx.institutionId!;
   const authUserId = ctx.session.authUserId;
 
-  const profile = await getStudentProfile(institutionId, authUserId, id);
+  // §Perf: start every fetch that does not depend on another's result at
+  // once (they used to run in ~6 sequential waves, each fetch being its own
+  // database round trip). Results are identical — only the waiting changes.
+  const profilePromise = getStudentProfile(institutionId, authUserId, id);
+  const yearsPromise = listStudentYears(institutionId, authUserId, id);
+  const skillExtrasPromise = Promise.all([
+    listSkillTypes(institutionId, authUserId),
+    listSkillActivities(institutionId, authUserId),
+    listCharacterRatingLabels(institutionId, authUserId),
+  ]);
+  const enabledModulesPromise = getEnabledModuleCodes(institutionId, authUserId);
+  const academicYearPromise = getCurrentAcademicYear(institutionId, authUserId);
+  // Rejections here are re-surfaced when awaited below (no unhandled rejection).
+  for (const pr of [profilePromise, yearsPromise, skillExtrasPromise, enabledModulesPromise, academicYearPromise]) pr.catch(() => undefined);
+
+  const profile = await profilePromise;
   if (!profile) notFound(); // RLS already guarantees this is null for another institution's id (§E.3)
 
   // Discipline & Character follow-up ("Discipline, Character related
@@ -90,7 +105,7 @@ export default async function StudentDetailPage({
     getCurrentEnrollment(institutionId, authUserId, id),
     listClasses(institutionId, authUserId),
     listSections(institutionId, authUserId),
-    getCurrentAcademicYear(institutionId, authUserId),
+    academicYearPromise,
     listParentsForStudent(institutionId, authUserId, id),
     listEnrollmentHistory(institutionId, authUserId, id),
     getStudent360(institutionId, authUserId, id),
@@ -120,9 +135,10 @@ export default async function StudentDetailPage({
   const educationMode = institution?.educationMode ?? "academic";
   const trackOrder = institution?.trackOrder ?? ["academic", "islamic"];
   const TRACK_LABEL: Record<string, string> = { academic: "Academic", islamic: "Islamic" };
-  const monthlyAttendance = academicYear
-    ? await getStudentMonthlyAttendance(institutionId, authUserId, id, academicYear.start_date, academicYear.end_date)
-    : [];
+  const monthlyAttendancePromise = academicYear
+    ? getStudentMonthlyAttendance(institutionId, authUserId, id, academicYear.start_date, academicYear.end_date)
+    : Promise.resolve([]);
+  monthlyAttendancePromise.catch(() => undefined);
 
   const classById = new Map(classes.map((c) => [c.id, c.name]));
   const sectionOptions = sections.map((s) => ({
@@ -144,26 +160,29 @@ export default async function StudentDetailPage({
   // §Portfolio-years: the Portfolio tab shows one academic year at a time
   // (?year=, default the current one) — that year's attendance, marks,
   // remark, achievements, activities and conduct.
-  const studentYears = await listStudentYears(institutionId, authUserId, id);
+  const studentYears = await yearsPromise;
   const portfolioYearRow = studentYears.find((y) => y.id === yearParam) ?? studentYears.find((y) => y.id === academicYear?.id) ?? null;
   const portfolioYear = portfolioYearRow ?? academicYear;
-  const yearIds = portfolioYear ? await getYearRecordIds(institutionId, authUserId, id, portfolioYear.id) : null;
-  const [attendanceSummary, academicPerformance, skillTypes, skillActivities, characterRatingLabels, portfolioSummary] = await Promise.all([
+  const [
+    monthlyAttendance, yearIds, attendanceSummary, academicPerformance, [skillTypes, skillActivities, characterRatingLabels],
+    portfolioSummary, enabledModules,
+  ] = await Promise.all([
+    monthlyAttendancePromise,
+    portfolioYear ? getYearRecordIds(institutionId, authUserId, id, portfolioYear.id) : Promise.resolve(null),
     portfolioYear
       ? getStudentAttendanceSummary(institutionId, authUserId, id, portfolioYear.start_date, portfolioYear.end_date)
       : Promise.resolve({ student_id: id, total_days: 0, present_days: 0, absent_days: 0, late_days: 0, present_percent: 0 }),
     portfolioYear
       ? getStudentAcademicPerformanceByTerm(institutionId, authUserId, id, portfolioYear.id)
       : Promise.resolve({ columns: [], rows: [] }),
-    listSkillTypes(institutionId, authUserId),
-    listSkillActivities(institutionId, authUserId),
-    listCharacterRatingLabels(institutionId, authUserId),
+    skillExtrasPromise,
     portfolioYear ? getPortfolioSummary(institutionId, authUserId, id, portfolioYear.id) : Promise.resolve(null),
+    enabledModulesPromise,
   ]);
   const isCurrentPortfolioYear = !portfolioYear || portfolioYear.id === academicYear?.id;
   // "Results of events must be added to student profiles": house, entries
   // and published results (Events & Activities), when the school has it.
-  const eventsView = (await getEnabledModuleCodes(institutionId, authUserId)).has("events")
+  const eventsView = enabledModules.has("events")
     ? await getStudentEventsView(institutionId, authUserId, id)
     : null;
   // Staff always sees discipline/character gated by discipline.view (same
