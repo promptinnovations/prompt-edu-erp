@@ -7,12 +7,13 @@ import {
   getExamination, listExamSubjects, getResults, listExamTypes,
   listDailyAssessments, getDailyAssessmentConsolidatedResult, getDailyAssessmentSeriesGrid,
   getDailyAssessmentSubjectAnalysis, getDailyAssessmentClassAnalysis, getDailyAssessmentStudentAnalysis,
-  listCeComponents, getExamScopePlan, listExamSubjectGrades, getExamSubjectClassIds,
+  listCeComponents, getExamScopePlan, listExamSubjectGrades, listExamSubjectGradeMarks, getExamSubjectClassIds,
   DEFAULT_OVERALL_PASS_PCT, PASS_COLOR, FAIL_COLOR, examinationWorkflowStatus,
 } from "../../../../modules/examination/service";
 import { getTeacherClassScope, scopeIncludesSubjectInClass } from "../../../../services/scope/teacher-scope-service";
 import { formatMarks } from "../../../../services/format/marks";
 import { ExamScopePlanner, ExamSubjectsSection } from "./ExamDetailForms";
+import ExamSubjectGradeMarksEditor from "./ExamSubjectGradeMarksEditor";
 import { ExamResultSettingsForm, CeComponentsForm, MarkEntryStatusControl } from "./ExamResultSettings";
 import DailyAssessmentSection from "./DailyAssessmentSection";
 import ExamJourney, { type JourneyStep } from "./ExamJourney";
@@ -115,7 +116,7 @@ export default async function ExaminationDetailPage({
   // once here and used to filter both.
   const teacherScope = canManage ? null : await getTeacherClassScope(institutionId, authUserId, ctx.userId);
 
-  const [examSubjects, subjects, ceComponents, subjectGrades, scopePlan, classesForGrades] = await Promise.all([
+  const [examSubjects, subjects, ceComponents, subjectGrades, scopePlan, classesForGrades, gradeMarks] = await Promise.all([
     listExamSubjects(institutionId, authUserId, id),
     listSubjects(institutionId, authUserId),
     listCeComponents(institutionId, authUserId, id),
@@ -127,7 +128,11 @@ export default async function ExaminationDetailPage({
     // needs to narrow the "grades" list itself (not just which subject rows
     // appear), which requires class_id -> name below.
     canManage ? Promise.resolve([]) : listClasses(institutionId, authUserId),
+    listExamSubjectGradeMarks(institutionId, authUserId, id),
   ]);
+  const visibleGradeMarks = teacherScope
+    ? gradeMarks.filter((g) => scopeIncludesSubjectInClass(teacherScope, g.classId, g.subjectId))
+    : gradeMarks;
   const results = await getResults(
     institutionId, authUserId, id,
     teacherScope ? [...teacherScope.classIds] : null
@@ -150,8 +155,9 @@ export default async function ExaminationDetailPage({
     examSubjectId: es.id,
     subjectId: es.subject_id,
     name: subjectById.get(es.subject_id) ?? "—",
-    maxMarks: es.max_marks,
-    passMarks: es.pass_marks,
+    // Migration 0079: show what the grades actually use (e.g. "40 / 80").
+    maxMarks: [...new Set(visibleGradeMarks.filter((g) => g.examSubjectId === es.id).map((g) => formatMarks(g.maxMarks)))].join(" / ") || es.max_marks,
+    passMarks: [...new Set(visibleGradeMarks.filter((g) => g.examSubjectId === es.id).map((g) => formatMarks(g.passMarks)))].join(" / ") || es.pass_marks,
     grades: subjectGrades[es.id] ?? [],
   })).sort((a, b) => a.name.localeCompare(b.name));
 
@@ -235,6 +241,12 @@ export default async function ExaminationDetailPage({
             ? "Each subject and the grades it is set for. Open a subject to enter marks."
             : "Subjects this exam covers — open a subject to enter marks for your class."}
         </p>
+        {canManage ? (
+          <ExamSubjectGradeMarksEditor
+            key={gradeMarks.map((g) => `${g.examSubjectId}${g.classId}${g.maxMarks}${g.passMarks}`).join(",")}
+            examinationId={id} rows={gradeMarks} disabled={isFinalized}
+          />
+        ) : null}
         <ExamSubjectsSection examinationId={id} linked={linkedSubjects} canManage={canManage} />
       </section>
 

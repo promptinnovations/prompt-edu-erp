@@ -73,7 +73,7 @@ export default async function MarksEntryPage({
         {subjectName} — marks entry
       </h1>
       <p className="text-sm text-zinc-500">
-        Max {formatMarks(examSubject.max_marks)}, pass {formatMarks(examSubject.pass_marks)}
+        Max {[...new Set(shownGrid.map((r) => formatMarks(r.grade_max ?? examSubject.max_marks)))].join(" / ") || formatMarks(examSubject.max_marks)}, pass {[...new Set(shownGrid.map((r) => formatMarks(r.grade_pass ?? examSubject.pass_marks)))].join(" / ") || formatMarks(examSubject.pass_marks)}
         {ce.components.length > 0 ? ` · CE max ${formatMarks(ceMax)} (${ce.components.map((c) => `${c.name} /${formatMarks(c.max_marks)}`).join(", ")})` : ""}
         {examination.finalized_at ? " · Results archived — marks are read-only" : examination.marks_closed_at ? " · Mark entry closed" : ""}
       </p>

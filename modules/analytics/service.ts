@@ -21,7 +21,7 @@ import { z } from "zod";
 import { unstable_cache } from "next/cache";
 import { getDbClient } from "../../services/db/client";
 import type { AttendanceScope } from "../attendance/service";
-import { isPass, PASS_COLOR, FAIL_COLOR, resolveGradeBand, computeStudentResult, loadResultSubjectDefs, loadStudentApplicableSubjects, examSubjectAppliesToClassSql, DEFAULT_OVERALL_PASS_PCT, type ResultUnitEntry } from "../examination/service";
+import { isPass, PASS_COLOR, FAIL_COLOR, resolveGradeBand, computeStudentResult, loadResultSubjectDefs, loadStudentApplicableSubjects, examSubjectAppliesToClassSql, examSubjectGradeMarkSql, DEFAULT_OVERALL_PASS_PCT, type ResultUnitEntry } from "../examination/service";
 import { resultAnalysisTag, classificationTag, ANALYTICS_VIEWS_TAG, safeRevalidateTag } from "../../services/cache/tags";
 import { runCoalesced } from "../../services/runtime/background";
 
@@ -829,7 +829,9 @@ async function getResultsByTeacherImpl(
       max_marks: string; pass_marks: string; marks_obtained: string;
     }>(
       `select ta.user_id as teacher_user_id, u.full_name as teacher_name,
-              es.subject_id, sub.name as subject_name, es.max_marks, es.pass_marks, m.marks_obtained
+              es.subject_id, sub.name as subject_name,
+              ${examSubjectGradeMarkSql("es", "se.class_id", "max_marks")} as max_marks,
+              ${examSubjectGradeMarkSql("es", "se.class_id", "pass_marks")} as pass_marks, m.marks_obtained
          from marks m
          join exam_subjects es on es.id = m.exam_subject_id
          join subjects sub on sub.id = es.subject_id
@@ -846,7 +848,7 @@ async function getResultsByTeacherImpl(
     interface Bucket { teacher_user_id: string; teacher_name: string; subject_id: string; subject_name: string; max_marks: number; pass_marks: number; marks: number[] }
     const buckets = new Map<string, Bucket>();
     for (const r of rows) {
-      const key = `${r.teacher_user_id}::${r.subject_id}`;
+      const key = `${r.teacher_user_id}::${r.subject_id}::${Number(r.max_marks)}::${Number(r.pass_marks)}`; // grades may have different totals (migration 0079)
       if (!buckets.has(key)) {
         buckets.set(key, {
           teacher_user_id: r.teacher_user_id, teacher_name: r.teacher_name,
@@ -988,8 +990,10 @@ export async function getTeacherExamReport(
 
     for (const a of assignments) {
       const { rows: examSubjectRows } = await scoped.query<{ id: string; max_marks: string; pass_marks: string }>(
-        "select id, max_marks, pass_marks from exam_subjects where examination_id = $1 and subject_id = $2",
-        [examinationId, a.subject_id]
+        `select es.id, ${examSubjectGradeMarkSql("es", "$3::uuid", "max_marks")} as max_marks,
+                ${examSubjectGradeMarkSql("es", "$3::uuid", "pass_marks")} as pass_marks
+           from exam_subjects es where es.examination_id = $1 and es.subject_id = $2`,
+        [examinationId, a.subject_id, a.class_id]
       );
       if (examSubjectRows.length === 0) continue;
       const examSubjectId = examSubjectRows[0].id;
@@ -1074,7 +1078,7 @@ export async function getTeacherPerformanceTrend(
     const { rows } = await scoped.query<{ id: string; name: string; date: string | null; sum_marks: string | null; sum_max: string | null }>(
       `select e.id, e.name, coalesce(e.start_date::text, e.created_at::text) as date,
               sum(m.marks_obtained) as sum_marks,
-              sum(es.max_marks) as sum_max
+              sum(${examSubjectGradeMarkSql("es", "se.class_id", "max_marks")}) as sum_max
          from examinations e
          join exam_subjects es on es.examination_id = e.id
          join teacher_assignments ta on ta.subject_id = es.subject_id and ta.role_type = 'subject_teacher'
@@ -1166,7 +1170,9 @@ async function getSubjectWiseByGradeImpl(
       student_id: string; student_name: string; marks_obtained: string | null; is_absent: boolean;
     }>(
       `select distinct c.id as class_id, c.name as class_name, c.sort_order,
-              es.subject_id, sub.name as subject_name, es.max_marks, es.pass_marks, sub.track,
+              es.subject_id, sub.name as subject_name,
+              ${examSubjectGradeMarkSql("es", "ec.class_id", "max_marks")} as max_marks,
+              ${examSubjectGradeMarkSql("es", "ec.class_id", "pass_marks")} as pass_marks, sub.track,
               se.student_id, s.full_name as student_name, m.marks_obtained, coalesce(m.is_absent, false) as is_absent
          from exam_classes ec
          join classes c on c.id = ec.class_id

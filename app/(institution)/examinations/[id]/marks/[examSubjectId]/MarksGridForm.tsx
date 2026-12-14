@@ -14,6 +14,8 @@ export interface GridStudent {
    *  own header, when this exam_subject's scope spans more than one class. */
   class_id: string; class_name: string | null; stage: string | null; section_name: string | null;
   mark_id: string | null; marks_obtained: string | null; is_absent: boolean; absence_kind?: string | null; entry_status: string | null;
+  /** This grade's own total marks (migration 0079); falls back to the subject total. */
+  grade_max?: string | null;
 }
 
 /** "Grade 5 A" style label — stage is left off (it's the institution's own
@@ -241,7 +243,7 @@ export default function MarksGridForm({
                   <input autoComplete="off" form={gridFormId}
                     name={`marks_${s.student_id}`}
                     type="number" inputMode="decimal" enterKeyHint="next"
-                    step="0.01" min={0} max={Number(maxMarks)}
+                    step="0.01" min={0} max={Number(s.grade_max ?? maxMarks)}
                     defaultValue={formatMarks(s.marks_obtained)}
                     disabled={!teacherCanEdit}
                     aria-label={`Marks for ${s.student_name}`}
@@ -284,7 +286,7 @@ export default function MarksGridForm({
                 })}
                 {showGrade ? (
                   <td className="py-1.5">
-                    <GradeCell row={values[s.student_id]} maxMarks={maxMarks} ceComponents={ceComponents} bands={gradeBands} />
+                    <GradeCell row={values[s.student_id]} maxMarks={s.grade_max ?? maxMarks} ceComponents={ceComponents} bands={gradeBands} />
                   </td>
                 ) : null}
                 <td className="py-1.5 text-right whitespace-nowrap">

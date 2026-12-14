@@ -5,7 +5,7 @@ import { requireRequestContext } from "../../../services/request-context";
 import { can, requirePermission } from "../../../services/permissions/permission-service";
 import {
   createExamination, updateExamination, deleteExamination,
-  addExamSubject, addExamClass, removeExamClass, removeExamSubject, saveExamScopePlan,
+  addExamSubject, addExamClass, removeExamClass, removeExamSubject, saveExamScopePlan, saveExamSubjectGradeMarks,
   enterMarksAndRecompute, deleteMarkAndRecompute, getMarkStudentId, correctMark,
   createDailyAssessment, enterDailyAssessmentMarks, updateDailyAssessment, deleteDailyAssessment, getDailyAssessment,
   enterCeMarksAndRecompute, setCeComponents, setInstitutionCeDefaults,
@@ -136,6 +136,25 @@ export async function saveExamScopePlanAction(_prevState: { error: string | null
     return { error: null, saved: `${out.grades} grade(s), ${out.subjects} subject(s) saved.` };
   } catch (err) {
     return { error: err instanceof Error ? err.message : "Failed to save exam scope." };
+  }
+}
+
+/** Total / pass marks per subject AND grade (migration 0079). Posts a JSON
+ *  `entries` field: [{ examSubjectId, classId, maxMarks, passMarks }]. */
+export async function saveExamSubjectGradeMarksAction(_prevState: { error: string | null; saved?: string }, formData: FormData) {
+  const ctx = await requireRequestContext();
+  if (!ctx.institutionId) return { error: "No active institution." };
+  const examinationId = String(formData.get("examinationId") ?? "");
+  try {
+    requirePermission(ctx.permissions, "settings.manage");
+    const entries = JSON.parse(String(formData.get("entries") ?? "[]")) as Array<{ examSubjectId: string; classId: string; maxMarks: number; passMarks: number }>;
+    const out = await saveExamSubjectGradeMarks(ctx.institutionId, ctx.session.authUserId, ctx.userId, examinationId, { entries });
+    revalidatePath(`/examinations/${examinationId}`);
+    revalidatePath("/examinations/status");
+    revalidatePath("/results");
+    return { error: null, saved: `${out.saved} grade total(s) saved.` };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Failed to save total marks." };
   }
 }
 

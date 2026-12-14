@@ -32,7 +32,7 @@
  */
 import { getDbClient, type DbClient } from "../../services/db/client";
 import { resolveGradeBand, subjectPercentFromUnits, type GradeUnit } from "../examination/grading";
-import { getPublishedDailyAssessmentResultsForStudent, getDailyAssessmentConsolidatedResult, type StudentDailyAssessmentResult } from "../examination/service";
+import { getPublishedDailyAssessmentResultsForStudent, getDailyAssessmentConsolidatedResult, examSubjectStudentMarkSql, type StudentDailyAssessmentResult } from "../examination/service";
 import { getPortfolioSummary, type PortfolioSummaryRecord } from "../portfolio-summary/service";
 import { listMentoringRecordsForPortal, type MentoringRecordRow } from "../mentoring/service";
 import { getLatestConsolidatedScore, type ConsolidatedScoreRecord } from "../scoring/service";
@@ -121,7 +121,7 @@ export async function getAcademicInsights(institutionId: string, authUserId: str
       ce: number | null; ce_max: number; ce_all_absent: boolean;
     }>(
       `select es.examination_id, es.subject_id, sub.name as subject_name,
-              m.marks_obtained::float8 as te, es.max_marks::float8 as te_max, coalesce(m.is_absent, false) as te_absent,
+              m.marks_obtained::float8 as te, ${examSubjectStudentMarkSql("es", "$1::uuid", "max_marks")}::float8 as te_max, coalesce(m.is_absent, false) as te_absent,
               ce.obtained as ce, coalesce(ce.max, 0) as ce_max, coalesce(ce.all_absent, false) as ce_all_absent
          from exam_subjects es
          join subjects sub on sub.id = es.subject_id

@@ -90,12 +90,30 @@ export function examSubjectAppliesToClassSql(es: string, classExpr: string): str
             or exists (select 1 from class_subjects cs1 where cs1.institution_id = ${es}.institution_id and cs1.class_id = ${classExpr} and cs1.subject_id = ${es}.subject_id))
     end)`;
 }
+/** Migration 0079 — the grade's own total / pass marks for an exam subject,
+ *  falling back to the exam subject's own value when the grade has none (every
+ *  exam saved before the per-grade option). `classExpr` is a SQL expression for
+ *  the class id. Use in place of `es.max_marks` / `es.pass_marks` wherever the
+ *  class is known. */
+export function examSubjectGradeMarkSql(es: string, classExpr: string, col: "max_marks" | "pass_marks" = "max_marks"): string {
+  return `coalesce((select esx.${col} from exam_subject_classes esx where esx.exam_subject_id = ${es}.id and esx.class_id = ${classExpr}), ${es}.${col})`;
+}
+/** Same, for a student: resolved through the student's active enrollment in
+ *  the exam's own academic year. */
+export function examSubjectStudentMarkSql(es: string, studentExpr: string, col: "max_marks" | "pass_marks" = "max_marks"): string {
+  return `coalesce((select esy.${col} from exam_subject_classes esy
+      join student_enrollments sey on sey.class_id = esy.class_id and sey.status = 'active' and sey.student_id = ${studentExpr}
+       and sey.academic_year_id = (select exy.academic_year_id from examinations exy where exy.id = ${es}.examination_id)
+     where esy.exam_subject_id = ${es}.id limit 1), ${es}.${col})`;
+}
 export interface MarkRow {
   student_id: string; student_name: string; admission_number: string;
   roll_number: number | null; gender: string | null; section_name: string | null;
   section_id: string | null;
   /** 'absent' | 'medical' | 'exempted' when is_absent (null = plain absent). */
   absence_kind?: string | null;
+  /** Migration 0079: this student's grade's own total / pass marks for the subject. */
+  grade_max?: string | null; grade_pass?: string | null;
   /** §"this (subject) should also be class wise, class should be specified
    *  on top" — when one exam_subject's scope spans multiple classes
    *  (several divisions, or several grades via the per-grade subject
@@ -1303,13 +1321,21 @@ export async function saveExamScopePlan(
     }
 
     // exam_subject_classes — replace; every exam_subject is now explicit.
+    // Migration 0079: keep each grade's own total/pass marks across the replace.
+    const { rows: keptMarks } = await scoped.query<{ exam_subject_id: string; class_id: string; max_marks: string | null; pass_marks: string | null }>(
+      "select exam_subject_id, class_id, max_marks, pass_marks from exam_subject_classes where examination_id = $1 and (max_marks is not null or pass_marks is not null)",
+      [examinationId]
+    );
+    const keptBy = new Map(keptMarks.map((k) => [`${k.exam_subject_id}|${k.class_id}`, k]));
     await scoped.query("delete from exam_subject_classes where examination_id = $1", [examinationId]);
     for (const link of desiredLinks) {
       const [sid, cid] = link.split("|");
+      const esId = esBySubject.get(sid);
+      const kept = keptBy.get(`${esId}|${cid}`);
       await scoped.query(
-        `insert into exam_subject_classes (institution_id, examination_id, exam_subject_id, class_id)
-         values ($1, $2, $3, $4) on conflict do nothing`,
-        [institutionId, examinationId, esBySubject.get(sid), cid]
+        `insert into exam_subject_classes (institution_id, examination_id, exam_subject_id, class_id, max_marks, pass_marks)
+         values ($1, $2, $3, $4, $5, $6) on conflict do nothing`,
+        [institutionId, examinationId, esId, cid, kept?.max_marks ?? null, kept?.pass_marks ?? null]
       );
     }
 
@@ -1358,6 +1384,132 @@ export async function listExamSubjectGrades(
     for (const r of sortClasses(rows)) (out[r.exam_subject_id] ??= []).push(r.class_name);
     return out;
   });
+}
+
+/** Migration 0079 — one row per (subject, grade) of an exam with the total /
+ *  pass marks that grade actually uses (its own value, else the subject's). */
+export interface ExamSubjectGradeMarkRow {
+  examSubjectId: string; subjectId: string; subjectName: string;
+  classId: string; className: string; stage: string | null;
+  maxMarks: string; passMarks: string; hasOwnValue: boolean; marksEntered: number;
+}
+
+export async function listExamSubjectGradeMarks(
+  institutionId: string, authUserId: string, examinationId: string
+): Promise<ExamSubjectGradeMarkRow[]> {
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const { rows } = await scoped.query<{
+      exam_subject_id: string; subject_id: string; subject_name: string; class_id: string; class_name: string; stage: string | null;
+      max_marks: string; pass_marks: string; own: boolean; entered: string;
+    }>(
+      `select distinct es.id as exam_subject_id, es.subject_id, sub.name as subject_name, c.id as class_id, c.name as class_name, c.stage,
+              ${examSubjectGradeMarkSql("es", "c.id", "max_marks")} as max_marks,
+              ${examSubjectGradeMarkSql("es", "c.id", "pass_marks")} as pass_marks,
+              exists (select 1 from exam_subject_classes o where o.exam_subject_id = es.id and o.class_id = c.id
+                       and (o.max_marks is not null or o.pass_marks is not null)) as own,
+              (select count(*) from marks m join student_enrollments sm on sm.student_id = m.student_id and sm.class_id = c.id
+                  and sm.status = 'active' and sm.academic_year_id = e.academic_year_id
+                where m.exam_subject_id = es.id and (m.marks_obtained is not null or m.is_absent))::text as entered
+         from exam_subjects es
+         join examinations e on e.id = es.examination_id
+         join subjects sub on sub.id = es.subject_id
+         join exam_classes ec on ec.examination_id = es.examination_id
+         join classes c on c.id = ec.class_id
+        where es.examination_id = $1 and ${examSubjectAppliesToClassSql("es", "ec.class_id")}`,
+      [examinationId]
+    );
+    return sortClasses(rows.map((r) => ({
+      examSubjectId: r.exam_subject_id, subjectId: r.subject_id, subjectName: r.subject_name,
+      classId: r.class_id, className: r.class_name, class_name: r.class_name, stage: r.stage,
+      maxMarks: r.max_marks, passMarks: r.pass_marks, hasOwnValue: r.own, marksEntered: Number(r.entered),
+    })));
+  });
+}
+
+const gradeMarksSchema = z.object({
+  entries: z.array(z.object({
+    examSubjectId: z.string().uuid(),
+    classId: z.string().uuid(),
+    maxMarks: z.number().positive().max(9999),
+    passMarks: z.number().nonnegative().max(9999),
+  })).min(1),
+});
+
+/** Saves the total / pass marks of individual (subject, grade) pairs. Only
+ *  the listed pairs change; marks, results of other grades and the subject's
+ *  own default value are untouched. Refuses a total below a mark already
+ *  entered for that grade. A legacy exam (subject not yet linked to grades
+ *  explicitly) is first given explicit links for exactly the grades the
+ *  subject already applied to, so behaviour is identical before the change. */
+export async function saveExamSubjectGradeMarks(
+  institutionId: string, authUserId: string, userId: string, examinationId: string, input: z.input<typeof gradeMarksSchema>
+): Promise<{ saved: number }> {
+  const data = gradeMarksSchema.parse(input);
+  for (const e of data.entries) {
+    if (e.passMarks > e.maxMarks) throw new Error("Pass marks can't be more than the total marks.");
+  }
+  const db = await getDbClient();
+  const out = await db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const { rows: ex } = await scoped.query<{ finalized: boolean; is_daily_assessment: boolean }>(
+      `select e.finalized_at is not null as finalized, et.is_daily_assessment
+         from examinations e join exam_types et on et.id = e.exam_type_id where e.id = $1`, [examinationId]
+    );
+    if (!ex[0]) throw new Error("Examination not found.");
+    if (ex[0].is_daily_assessment) throw new Error("Daily Assessment registers don't use exam subjects.");
+    if (ex[0].finalized) throw new Error("This examination has been finalized — its marks are locked.");
+
+    const esIds = [...new Set(data.entries.map((e) => e.examSubjectId))];
+    const { rows: owned } = await scoped.query<{ id: string }>(
+      "select id from exam_subjects where examination_id = $1 and id = any($2::uuid[])", [examinationId, esIds]
+    );
+    if (owned.length !== esIds.length) throw new Error("Unknown subject for this examination.");
+
+    // Make implicit (legacy) links explicit, exactly as the resolver sees them.
+    for (const esId of esIds) {
+      const { rows: has } = await scoped.query("select 1 from exam_subject_classes where exam_subject_id = $1 limit 1", [esId]);
+      if (has.length > 0) continue;
+      await scoped.query(
+        `insert into exam_subject_classes (institution_id, examination_id, exam_subject_id, class_id)
+         select distinct $1, es.examination_id, es.id, ec.class_id
+           from exam_subjects es join exam_classes ec on ec.examination_id = es.examination_id
+          where es.id = $2 and ${examSubjectAppliesToClassSql("es", "ec.class_id")}
+         on conflict do nothing`,
+        [institutionId, esId]
+      );
+    }
+
+    for (const e of data.entries) {
+      const { rows: tooHigh } = await scoped.query<{ n: string; top: string }>(
+        `select count(*)::text as n, max(m.marks_obtained)::text as top
+           from marks m
+           join exam_subjects es on es.id = m.exam_subject_id
+           join examinations ex on ex.id = es.examination_id
+           join student_enrollments se on se.student_id = m.student_id and se.class_id = $2 and se.status = 'active'
+                and se.academic_year_id = ex.academic_year_id
+          where m.exam_subject_id = $1 and m.marks_obtained > $3`,
+        [e.examSubjectId, e.classId, e.maxMarks]
+      );
+      if (Number(tooHigh[0]?.n ?? 0) > 0) {
+        throw new Error(`A mark of ${tooHigh[0].top} is already entered for this subject in that grade, which is above ${e.maxMarks}. Correct that mark first, or keep the higher total.`);
+      }
+      const { rows: upd } = await scoped.query(
+        `update exam_subject_classes set max_marks = $3, pass_marks = $4
+          where exam_subject_id = $1 and class_id = $2 returning id`,
+        [e.examSubjectId, e.classId, e.maxMarks, e.passMarks]
+      );
+      if (upd.length === 0) throw new Error("That subject isn't set for that grade in this exam.");
+    }
+
+    await recordAudit(scoped, {
+      institutionId, userId, action: "update", module: "examination", entityType: "exam_subject_grade_marks", entityId: examinationId,
+      after: { entries: data.entries },
+    });
+    await computeResultsScoped(scoped, institutionId, examinationId);
+    return { saved: data.entries.length };
+  });
+  safeRevalidateTag(resultAnalysisTag(institutionId, examinationId));
+  return out;
 }
 
 /** Guarded like deleteExamType() — a subject with marks already entered
@@ -1439,7 +1591,9 @@ export async function getMarkEntryStatus(institutionId: string, authUserId: stri
   const db = await getDbClient();
   return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
     const { rows } = await scoped.query<MarkEntryStatusRow>(
-      `select es.id as exam_subject_id, es.subject_id, sub.name as subject_name, es.max_marks, es.pass_marks,
+      `select es.id as exam_subject_id, es.subject_id, sub.name as subject_name,
+              min(${examSubjectGradeMarkSql("es", "ec.class_id", "max_marks")}) as max_marks,
+              min(${examSubjectGradeMarkSql("es", "ec.class_id", "pass_marks")}) as pass_marks,
               ec.class_id, cl.name as class_name, cl.stage,
               count(distinct se.student_id) as expected,
               count(distinct m.student_id) as entered
@@ -1582,7 +1736,9 @@ export async function getMarksGrid(institutionId: string, authUserId: string, ex
       `select s.id as student_id, s.full_name as student_name, s.admission_number,
               se.roll_number, s.gender, sec.name as section_name, se.section_id,
               c.id as class_id, c.name as class_name, c.stage,
-              m.id as mark_id, m.marks_obtained, coalesce(m.is_absent, false) as is_absent, m.absence_kind, m.entry_status
+              m.id as mark_id, m.marks_obtained, coalesce(m.is_absent, false) as is_absent, m.absence_kind, m.entry_status,
+              min(${examSubjectGradeMarkSql("es", "ec.class_id", "max_marks")})::text as grade_max,
+              min(${examSubjectGradeMarkSql("es", "ec.class_id", "pass_marks")})::text as grade_pass
          from exam_subjects es
          join examinations e on e.id = es.examination_id
          join exam_classes ec on ec.examination_id = es.examination_id
@@ -1683,8 +1839,20 @@ export async function enterMarks(
     await assertExamSubjectNotFinalized(scoped, examSubjectId);
     if (!opts.allowWhenClosed) await assertMarkEntryOpenForTeachers(scoped, examSubjectId);
     const { rows: subj } = await scoped.query<{ max_marks: string }>("select max_marks from exam_subjects where id = $1", [examSubjectId]);
-    const max = subj[0] ? Number(subj[0].max_marks) : null;
+    const subjectMax = subj[0] ? Number(subj[0].max_marks) : null;
+    // Migration 0079: a grade may have its own total — look it up per student.
+    const { rows: gradeMax } = await scoped.query<{ student_id: string; max_marks: string }>(
+      `select se.student_id, esc.max_marks
+         from exam_subjects es
+         join examinations ex on ex.id = es.examination_id
+         join student_enrollments se on se.status = 'active' and se.academic_year_id = ex.academic_year_id and se.student_id = any($2::uuid[])
+         join exam_subject_classes esc on esc.exam_subject_id = es.id and esc.class_id = se.class_id and esc.max_marks is not null
+        where es.id = $1`,
+      [examSubjectId, data.map((e) => e.studentId)]
+    );
+    const maxByStudent = new Map(gradeMax.map((g) => [g.student_id, Number(g.max_marks)]));
     for (const e of data) {
+      const max = maxByStudent.get(e.studentId) ?? subjectMax;
       if (!e.isAbsent && e.marksObtained != null && (!Number.isFinite(e.marksObtained) || e.marksObtained < 0 || (max != null && e.marksObtained > max))) {
         throw new Error(`Marks must be between 0 and ${max ?? "the subject maximum"}.`);
       }
@@ -1922,7 +2090,7 @@ export async function correctMark(
   const db = await getDbClient();
   const examSubjectId = await db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
     const { rows } = await scoped.query<{ marks_obtained: string | null; exam_subject_id: string; max_marks: string }>(
-      `select m.marks_obtained, m.exam_subject_id, es.max_marks
+      `select m.marks_obtained, m.exam_subject_id, ${examSubjectStudentMarkSql("es", "m.student_id", "max_marks")} as max_marks
          from marks m join exam_subjects es on es.id = m.exam_subject_id where m.id = $1`, [markId]
     );
     if (rows.length === 0) throw new Error("Mark not found");
@@ -2278,6 +2446,30 @@ export async function loadStudentApplicableSubjects(
   return out;
 }
 
+/** Migration 0079: per-student overrides of an exam subject's total / pass
+ *  marks (the student's grade has its own value). Empty for every exam that
+ *  never set one — callers then behave exactly as before. */
+export async function loadStudentGradeMarkOverrides(
+  scoped: DbClient, examinationId: string
+): Promise<Map<string, Map<string, { max: number | null; pass: number | null }>>> {
+  const { rows } = await scoped.query<{ student_id: string; exam_subject_id: string; max_marks: string | null; pass_marks: string | null }>(
+    `select distinct se.student_id, es.id as exam_subject_id, esc.max_marks, esc.pass_marks
+       from exam_subjects es
+       join examinations e on e.id = es.examination_id
+       join exam_subject_classes esc on esc.exam_subject_id = es.id and (esc.max_marks is not null or esc.pass_marks is not null)
+       join student_enrollments se on se.class_id = esc.class_id and se.status = 'active' and se.academic_year_id = e.academic_year_id
+      where es.examination_id = $1`,
+    [examinationId]
+  );
+  const out = new Map<string, Map<string, { max: number | null; pass: number | null }>>();
+  for (const r of rows) {
+    const m = out.get(r.student_id) ?? new Map<string, { max: number | null; pass: number | null }>();
+    m.set(r.exam_subject_id, { max: r.max_marks == null ? null : Number(r.max_marks), pass: r.pass_marks == null ? null : Number(r.pass_marks) });
+    out.set(r.student_id, m);
+  }
+  return out;
+}
+
 async function computeResultsScoped(
   scoped: DbClient, institutionId: string, examinationId: string
 ): Promise<{ computed: number; skippedIncomplete: number }> {
@@ -2324,6 +2516,7 @@ async function computeResultsScoped(
   }
 
   const applicable = await loadStudentApplicableSubjects(scoped, examinationId);
+  const gradeOverrides = await loadStudentGradeMarkOverrides(scoped, examinationId);
 
   // §Speed: compute every student first, then write all results in ONE
   // statement (was one round trip per student).
@@ -2334,8 +2527,23 @@ async function computeResultsScoped(
   };
   for (const [studentId, entries] of byStudent) {
     const mine = applicable.get(studentId);
-    const studentSubjects = mine ? subjects.filter((s) => mine.has(s.id)) : subjects;
-    if (studentSubjects.length === 0) continue;
+    const baseSubjects = mine ? subjects.filter((s) => mine.has(s.id)) : subjects;
+    if (baseSubjects.length === 0) continue;
+    // Migration 0079: this student's grade may have its own total/pass marks.
+    const ov = gradeOverrides.get(studentId);
+    const studentSubjects = ov
+      ? baseSubjects.map((s) => {
+          const o = ov.get(s.id);
+          if (!o) return s;
+          const mainMax = o.max ?? s.mainMaxMarks;
+          return {
+            ...s,
+            passMarks: o.pass ?? s.passMarks,
+            mainMaxMarks: mainMax,
+            units: s.units.map((u) => (u.key === `m:${s.id}` ? { ...u, maxMarks: mainMax } : u)),
+          };
+        })
+      : baseSubjects;
     const r = computeStudentResult({ subjects: studentSubjects, entries, subjectPassPct, overallPassPct });
     // No sat subject at all (e.g. absent everywhere) => no percentage to grade.
     const band = r.maxTotal > 0 ? resolveGradeBand(bands, r.percentage) : null;
@@ -2597,7 +2805,9 @@ export async function getExaminationMarksMatrix(
     const { rows } = await scoped.query<Omit<ExaminationMarksMatrixRow, "ce_components">>(
       `select distinct se.student_id, s.full_name as student_name, s.admission_number,
               se.roll_number, s.gender, sec.name as section_name, c.name as class_name,
-              es.id as exam_subject_id, sub.name as subject_name, es.max_marks, es.pass_marks,
+              es.id as exam_subject_id, sub.name as subject_name,
+              ${examSubjectGradeMarkSql("es", "se.class_id", "max_marks")} as max_marks,
+              ${examSubjectGradeMarkSql("es", "se.class_id", "pass_marks")} as pass_marks,
               m.marks_obtained, coalesce(m.is_absent, false) as is_absent
          from exam_subjects es
          join examinations e on e.id = es.examination_id
@@ -3127,7 +3337,7 @@ export async function getStudentExamReport(
     if (examRows.length === 0) return null;
 
     const { rows: subjectRows } = await scoped.query<StudentSubjectMarkRow>(
-      `select sub.id as subject_id, sub.name as subject_name, m.marks_obtained, es.max_marks,
+      `select sub.id as subject_id, sub.name as subject_name, m.marks_obtained, ${examSubjectStudentMarkSql("es", "$2::uuid", "max_marks")} as max_marks,
               coalesce(m.is_absent, false) as is_absent, sub.track
          from exam_subjects es
          join subjects sub on sub.id = es.subject_id
@@ -3227,7 +3437,7 @@ export async function getStudentAcademicPerformanceByTerm(
       marks_obtained: string | null; max_marks: string; is_absent: boolean;
     }>(
       `select es.examination_id, sub.id as subject_id, sub.name as subject_name,
-              m.marks_obtained, es.max_marks, coalesce(m.is_absent, false) as is_absent
+              m.marks_obtained, ${examSubjectStudentMarkSql("es", "$2::uuid", "max_marks")} as max_marks, coalesce(m.is_absent, false) as is_absent
          from exam_subjects es
          join subjects sub on sub.id = es.subject_id
          join marks m on m.exam_subject_id = es.id and m.student_id = $2
