@@ -20,7 +20,7 @@ import { createClass, createSection, createSubject, assignSubjectToClass, getCur
 import { createStudent } from "../../modules/students/service";
 import {
   listExamTypes, createExamination, saveExamScopePlan, listExamSubjects, listExamSubjectGradeMarks, saveExamSubjectGradeMarks,
-  enterMarks, enterMarksAndRecompute, getResults, getExaminationMarksMatrix, getMarksGrid,
+  enterMarks, enterMarksAndRecompute, addExamSubjectLine, listStudentGradeMaxOverrides, getResults, getExaminationMarksMatrix, getMarksGrid,
 } from "../../modules/examination/service";
 
 let inst: string, adminAuth: string, adminUserId: string, yearId: string, examTypeId: string;
@@ -163,5 +163,25 @@ describe("an exam that never sets per-grade totals behaves as before", () => {
       { studentId: stu1, marksObtained: 95, isAbsent: false }, { studentId: stu10, marksObtained: 100, isAbsent: false },
     ]);
     await expect(enterMarks(inst, adminAuth, adminUserId, englishEs, [{ studentId: stu1, marksObtained: 101, isAbsent: false }])).rejects.toThrow(/between 0 and 100/);
+  });
+});
+
+describe("bulk set-up / import honour per-grade totals", () => {
+  it("set-up lines for the same subject with different totals per class; import limit follows the grade", async () => {
+    const exam = await createExamination(inst, adminAuth, adminUserId, { examTypeId, academicYearId: yearId, name: "GM Bulk" });
+    const db = await getDbClient();
+    const ids = await db.withInstitutionContext({ institutionId: inst, authUserId: adminAuth }, async (scoped) => {
+      const a = await addExamSubjectLine(inst, adminUserId, { examinationId: exam.id, classId: c1, subjectId: english, maxMarks: 40, passMarks: 14, ceMax: null }, scoped);
+      const b = await addExamSubjectLine(inst, adminUserId, { examinationId: exam.id, classId: c10, subjectId: english, maxMarks: 80, passMarks: 28, ceMax: null }, scoped);
+      return [a.examSubjectId, b.examSubjectId];
+    });
+    expect(ids[0]).toBe(ids[1]); // one exam subject, two grade totals
+    const rows = await listExamSubjectGradeMarks(inst, adminAuth, exam.id);
+    const eng = rows.filter((r) => r.subjectId === english);
+    expect(Number(eng.find((r) => r.classId === c1)!.maxMarks)).toBe(40);
+    expect(Number(eng.find((r) => r.classId === c10)!.maxMarks)).toBe(80);
+    const overrides = await listStudentGradeMaxOverrides(inst, adminAuth);
+    expect(overrides.get(`${ids[0]}::${stu10}`)).toBe(80);
+    expect(overrides.get(`${ids[0]}::${stu1}`)).toBeUndefined(); // grade 1 uses the subject's own 40
   });
 });

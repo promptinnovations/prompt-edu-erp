@@ -559,7 +559,7 @@ describe("Exam set-up + CE marks bulk import (Term 1 style: written + CE per sub
       ]),
     });
     expect(setup.rows.map((r) => `${r.status} ${r.errors.join("|")}`)).toEqual(["valid ", "valid ", expect.stringContaining("invalid"), expect.stringContaining("invalid")]);
-    expect(setup.rows[2].errors[0]).toMatch(/one maximum per examination/);
+    expect(setup.rows[2].errors[0]).toMatch(/one maximum per subject/);
     expect((await confirmImport(institutionA, adminAuth, adminUserId, setup.batchId)).importedRows).toBe(2);
 
     const subjects = await listSubjects(institutionA, adminAuth);

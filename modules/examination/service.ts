@@ -930,6 +930,23 @@ export async function listAllExamSubjectsWithNames(institutionId: string, authUs
   });
 }
 
+/** Migration 0079 — for the bulk marks import: a student's own grade total for
+ *  an exam subject, only where the grade has one (key `examSubjectId::studentId`). */
+export async function listStudentGradeMaxOverrides(institutionId: string, authUserId: string): Promise<Map<string, number>> {
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const { rows } = await scoped.query<{ exam_subject_id: string; student_id: string; max_marks: string }>(
+      `select esc.exam_subject_id, se.student_id, esc.max_marks
+         from exam_subject_classes esc
+         join exam_subjects es on es.id = esc.exam_subject_id
+         join examinations e on e.id = es.examination_id
+         join student_enrollments se on se.class_id = esc.class_id and se.status = 'active' and se.academic_year_id = e.academic_year_id
+        where esc.max_marks is not null`
+    );
+    return new Map(rows.map((r) => [`${r.exam_subject_id}::${r.student_id}`, Number(r.max_marks)]));
+  });
+}
+
 /** Bulk exam set-up (one line = one subject for one class): makes sure the
  *  examination covers the class, the subject exists in the examination (with
  *  its written-exam maximum and pass marks), the subject is offered to that
@@ -971,6 +988,30 @@ export async function addExamSubjectLine(
      values ($1, $2, $3, $4) on conflict do nothing`,
     [institutionId, input.examinationId, examSubjectId, input.classId]
   );
+  // Migration 0079: a line whose total / pass marks differ from the subject's
+  // own value is stored as this grade's own value (the subject's value stays
+  // as it was). Lines that match change nothing.
+  const { rows: cur } = await scoped.query<{ max_marks: string; pass_marks: string; g_max: string | null; g_pass: string | null }>(
+    `select es.max_marks, es.pass_marks, esc.max_marks as g_max, esc.pass_marks as g_pass
+       from exam_subjects es join exam_subject_classes esc on esc.exam_subject_id = es.id and esc.class_id = $2
+      where es.id = $1`, [examSubjectId, input.classId]
+  );
+  const effMax = cur[0] ? Number(cur[0].g_max ?? cur[0].max_marks) : input.maxMarks;
+  const effPass = cur[0] ? Number(cur[0].g_pass ?? cur[0].pass_marks) : input.passMarks;
+  if (cur[0] && (effMax !== input.maxMarks || effPass !== input.passMarks)) {
+    const { rows: tooHigh } = await scoped.query<{ n: string }>(
+      `select count(*)::text as n from marks m
+         join student_enrollments se on se.student_id = m.student_id and se.class_id = $2 and se.status = 'active'
+         join examinations ex on ex.id = $3 and ex.academic_year_id = se.academic_year_id
+        where m.exam_subject_id = $1 and m.marks_obtained > $4`,
+      [examSubjectId, input.classId, input.examinationId, input.maxMarks]
+    );
+    if (Number(tooHigh[0]?.n ?? 0) > 0) throw new Error("Marks above the new maximum are already entered for this subject in this class.");
+    await scoped.query(
+      "update exam_subject_classes set max_marks = $3, pass_marks = $4 where exam_subject_id = $1 and class_id = $2",
+      [examSubjectId, input.classId, input.maxMarks, input.passMarks]
+    );
+  }
   if (input.ceMax != null && input.ceMax > 0) {
     await scoped.query(
       `update examinations set ce_mode = case when ce_enabled then ce_mode else 'total' end, ce_enabled = true where id = $1`,

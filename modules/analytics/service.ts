@@ -845,25 +845,33 @@ async function getResultsByTeacherImpl(
       [institutionId, examinationId, academicYearId]
     );
 
-    interface Bucket { teacher_user_id: string; teacher_name: string; subject_id: string; subject_name: string; max_marks: number; pass_marks: number; marks: number[] }
+    // One row per teacher + subject. Grades may have different totals
+    // (migration 0079), so each mark keeps its own grade's total / pass marks;
+    // when they differ, the row's marks are shown on the largest total
+    // (scaled by percentage). With a single total — every exam before the
+    // per-grade option — nothing is scaled and the numbers are unchanged.
+    interface Entry { v: number; max: number; pass: number }
+    interface Bucket { teacher_user_id: string; teacher_name: string; subject_id: string; subject_name: string; entries: Entry[] }
     const buckets = new Map<string, Bucket>();
     for (const r of rows) {
-      const key = `${r.teacher_user_id}::${r.subject_id}::${Number(r.max_marks)}::${Number(r.pass_marks)}`; // grades may have different totals (migration 0079)
+      const key = `${r.teacher_user_id}::${r.subject_id}`;
       if (!buckets.has(key)) {
         buckets.set(key, {
           teacher_user_id: r.teacher_user_id, teacher_name: r.teacher_name,
-          subject_id: r.subject_id, subject_name: r.subject_name,
-          max_marks: Number(r.max_marks), pass_marks: Number(r.pass_marks), marks: [],
+          subject_id: r.subject_id, subject_name: r.subject_name, entries: [],
         });
       }
-      buckets.get(key)!.marks.push(Number(r.marks_obtained));
+      buckets.get(key)!.entries.push({ v: Number(r.marks_obtained), max: Number(r.max_marks), pass: Number(r.pass_marks) });
     }
-
-    const passPct = (b: Bucket) => (b.max_marks > 0 ? (b.pass_marks / b.max_marks) * 100 : 0);
 
     return Array.from(buckets.values())
       .map((b): TeacherResultRow => {
-        const sorted = [...b.marks].sort((x, y) => x - y);
+        const refMax = Math.max(...b.entries.map((e) => e.max));
+        const scale = (e: Entry) => (e.max > 0 && e.max !== refMax ? (e.v * refMax) / e.max : e.v);
+        const mixed = b.entries.some((e) => e.max !== refMax);
+        const tidy = (v: number) => (mixed ? Math.round(v * 100) / 100 : v);
+        const marks = b.entries.map(scale);
+        const sorted = [...marks].sort((x, y) => x - y);
         const n = sorted.length;
         const median = n === 0 ? null
           : n % 2 === 1 ? sorted[(n - 1) / 2]
@@ -872,23 +880,24 @@ async function getResultsByTeacherImpl(
         const gradeCounts: Record<string, number> = {};
         let failCount = 0;
         let fullMarksCount = 0;
-        for (const v of b.marks) {
-          const pct = b.max_marks > 0 ? (v / b.max_marks) * 100 : 0;
+        for (const e of b.entries) {
+          const pct = e.max > 0 ? (e.v / e.max) * 100 : 0;
           const label = bandFor(pct);
           if (label) gradeCounts[label] = (gradeCounts[label] ?? 0) + 1;
-          if (!isPass(pct, passPct(b))) failCount++;
-          if (v >= b.max_marks) fullMarksCount++;
+          const passPct = e.max > 0 ? (e.pass / e.max) * 100 : 0;
+          if (!isPass(pct, passPct)) failCount++;
+          if (e.v >= e.max) fullMarksCount++;
         }
         return {
           teacher_user_id: b.teacher_user_id, teacher_name: b.teacher_name,
           subject_id: b.subject_id, subject_name: b.subject_name,
-          max_marks: b.max_marks,
+          max_marks: refMax,
           marked_count: n,
           average_marks: n > 0 ? Math.round((sum / n) * 100) / 100 : null,
           pass_percentage: n > 0 ? Math.round(((n - failCount) / n) * 10000) / 100 : null,
-          highest_marks: n > 0 ? sorted[n - 1] : null,
-          lowest_marks: n > 0 ? sorted[0] : null,
-          median_marks: median,
+          highest_marks: n > 0 ? tidy(sorted[n - 1]) : null,
+          lowest_marks: n > 0 ? tidy(sorted[0]) : null,
+          median_marks: median == null ? null : tidy(median),
           full_marks_count: fullMarksCount, fail_count: failCount,
           grade_counts: gradeCounts,
         };

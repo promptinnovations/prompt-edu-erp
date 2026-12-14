@@ -31,7 +31,7 @@ import { submitAchievement, listAchievementCategories, listAchievementLevels } f
 import { createStudentLoginAccount } from "../portal/service";
 import {
   createExamination, listExamTypes, listExaminations, getOrCreateDailyAssessmentSession, upsertDailyAssessmentMark,
-  listAllExamSubjectsWithNames, enterMarks, computeResults, addExamSubjectLine, enterCeMarks,
+  listAllExamSubjectsWithNames, listStudentGradeMaxOverrides, enterMarks, computeResults, addExamSubjectLine, enterCeMarks,
 } from "../examination/service";
 import { createCalendarEvent, CALENDAR_EVENT_TYPES } from "../calendar/service";
 import { upsertTimetablePeriod } from "../substitution/service";
@@ -912,11 +912,13 @@ const marksDefinition: EntityImportDefinition = {
     admissionNumber: "2026-001", marksObtained: "78", absent: "",
   },
   async prepareContext(institutionId, authUserId) {
-    const [examSubjects, students] = await Promise.all([
+    const [examSubjects, students, gradeMax] = await Promise.all([
       listAllExamSubjectsWithNames(institutionId, authUserId),
       listStudents(institutionId, authUserId),
+      listStudentGradeMaxOverrides(institutionId, authUserId),
     ]);
     return {
+      gradeMax,
       examSubjectsByKey: new Map(examSubjects.map((es) => [
         `${normKey(es.examination_name)}::${normKey(es.subject_name)}`,
         { examSubjectId: es.exam_subject_id, examinationId: es.examination_id, maxMarks: Number(es.max_marks) },
@@ -952,7 +954,12 @@ const marksDefinition: EntityImportDefinition = {
       marksObtained = Number(marksObtainedRaw);
       if (!Number.isFinite(marksObtained)) errors.push(`"Marks obtained" must be a number.`);
       else if (marksObtained < 0) errors.push(`"Marks obtained" can't be negative.`);
-      else if (examSubject && marksObtained > examSubject.maxMarks) errors.push(`"Marks obtained" (${marksObtained}) can't exceed the maximum mark (${examSubject.maxMarks}).`);
+      else if (examSubject) {
+        // Migration 0079: the student's own grade may have its own total.
+        const ownMax = studentId ? (context.gradeMax as Map<string, number> | undefined)?.get(`${examSubject.examSubjectId}::${studentId}`) : undefined;
+        const limit = ownMax ?? examSubject.maxMarks;
+        if (marksObtained > limit) errors.push(`"Marks obtained" (${marksObtained}) can't exceed the maximum mark (${limit}).`);
+      }
     }
     if (errors.length > 0) return { status: "invalid", errors };
 
@@ -1045,10 +1052,16 @@ const examSubjectsDefinition: EntityImportDefinition = {
     const subjectKey = `${examinationId}::${subjectId}`;
     const existing = (context.existingMax as Map<string, number>).get(subjectKey);
     const inFile = (context.fileSetup as Map<string, { max: number; ce: number | null }>).get(subjectKey);
-    const priorMax = existing ?? inFile?.max;
-    if (priorMax != null && priorMax !== maxMarks) {
-      return { status: "invalid", errors: [`"${subjectName}" already has a maximum of ${priorMax} in this examination. One subject has one maximum per examination — put classes with a different maximum in a separate examination.`] };
+    // Migration 0079: different classes may have different maximums for the
+    // same subject — but one class can't have two in the same file.
+    void existing;
+    const classMax = ((context as { classMax?: Map<string, number> }).classMax ??= new Map<string, number>());
+    const classKey = `${subjectKey}::${classId}`;
+    const priorClassMax = classMax.get(classKey);
+    if (priorClassMax != null && priorClassMax !== maxMarks) {
+      return { status: "invalid", errors: [`"${subjectName}" already has a maximum of ${priorClassMax} for this class in this file — one class has one maximum per subject (different classes can differ).`] };
     }
+    classMax.set(classKey, maxMarks);
     if (inFile && inFile.ce !== ceMax) {
       return { status: "invalid", errors: [`"${subjectName}" has a different CE maximum in another row of this examination (${inFile.ce ?? "none"}).`] };
     }
