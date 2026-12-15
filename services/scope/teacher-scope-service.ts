@@ -56,6 +56,27 @@ export interface TeacherClassScope {
    *  whole class, subject or null = no subject restriction). Lets mark entry
    *  narrow a teacher to their own DIVISIONS, not just their class. */
   assignments: { classId: string; sectionId: string | null; subjectId: string | null; roleType: string }[];
+  /** subject id -> simplified name (letters/digits only, lower case). Lets
+   *  access treat "QURAN & HIFZ" / "Quran & Hifz" / "Quran" as one subject —
+   *  an institution often ends up with several near-identical subject records
+   *  and the teacher is assigned to only one of them. */
+  subjectKeyById: Map<string, string>;
+}
+
+/** Simplified subject name used to recognise the same subject entered twice. */
+export function subjectNameKey(name: string): string {
+  return name.toLowerCase().replace(/[^a-z0-9\u0600-\u06ff\u0d00-\u0d7f]/g, "");
+}
+
+/** Same subject written two ways: identical once simplified, or one is the
+ *  beginning of the other ("masaailulfiqh" / "masaailulfiqhahkamuthajveed").
+ *  Names under 5 characters must match exactly, so short names never
+ *  collide by accident. */
+export function sameSubjectFamily(a: string | undefined, b: string | undefined): boolean {
+  if (!a || !b) return false;
+  if (a === b) return true;
+  const [short, long] = a.length <= b.length ? [a, b] : [b, a];
+  return short.length >= 5 && long.startsWith(short);
 }
 
 const EMPTY_SCOPE: TeacherClassScope = {
@@ -66,6 +87,7 @@ const EMPTY_SCOPE: TeacherClassScope = {
   classIdsAsClassTeacher: new Set(),
   dedicatedSubjectsByClass: new Map(),
   assignments: [],
+  subjectKeyById: new Map(),
 };
 
 /** Resolves `teacherUserId`'s (a `users.id`, NOT an auth_user_id — matches
@@ -133,7 +155,13 @@ export async function getTeacherClassScope(
       }
     }
 
-    return { classIds, sectionIds, classIdsWithAllSections, subjectIdsByClass, classIdsAsClassTeacher, dedicatedSubjectsByClass, assignments };
+    const subjectKeyById = new Map<string, string>();
+    if (subjectIdsByClass.size > 0) {
+      const { rows: subjRows } = await scoped.query<{ id: string; name: string }>("select id, name from subjects");
+      for (const r of subjRows) subjectKeyById.set(r.id, subjectNameKey(r.name));
+    }
+
+    return { classIds, sectionIds, classIdsWithAllSections, subjectIdsByClass, classIdsAsClassTeacher, dedicatedSubjectsByClass, assignments, subjectKeyById };
   });
 }
 
@@ -142,6 +170,13 @@ export async function getTeacherClassScope(
  *  for `classId`. */
 export function scopeIncludesSection(scope: TeacherClassScope, classId: string, sectionId: string): boolean {
   return scope.classIdsWithAllSections.has(classId) || scope.sectionIds.has(sectionId);
+}
+
+function teachesSameNamedSubject(scope: TeacherClassScope, subjectIds: Iterable<string>, subjectId: string): boolean {
+  const key = scope.subjectKeyById.get(subjectId);
+  if (!key) return false;
+  for (const id of subjectIds) if (sameSubjectFamily(scope.subjectKeyById.get(id), key)) return true;
+  return false;
 }
 
 /** True if this teacher may act on `subjectId` in `classId` — used to gate
@@ -180,7 +215,7 @@ export function scopeIncludesSubjectInClass(scope: TeacherClassScope, classId: s
   const allowedSubjects = scope.subjectIdsByClass.get(classId);
   if (!allowedSubjects || allowedSubjects.size === 0) {
     if (scope.classIds.has(classId)) return true;
-  } else if (allowedSubjects.has(subjectId)) {
+  } else if (allowedSubjects.has(subjectId) || teachesSameNamedSubject(scope, allowedSubjects, subjectId)) {
     return true;
   }
   // The CLASS TEACHER of a class may enter marks for EVERY subject of that
@@ -205,7 +240,7 @@ export function allowedSectionsForSubjectInClass(
   };
   const rowsInClass = scope.assignments.filter((a) => a.classId === classId);
   if (!rowsInClass.some((a) => a.subjectId)) add(rowsInClass);
-  else add(rowsInClass.filter((a) => a.subjectId === subjectId));
+  else add(rowsInClass.filter((a) => !!a.subjectId && (a.subjectId === subjectId || teachesSameNamedSubject(scope, [a.subjectId], subjectId))));
   // Class teacher: every subject, in the division(s) they are class teacher of.
   add(rowsInClass.filter((a) => a.roleType === "class_teacher"));
   return out;
