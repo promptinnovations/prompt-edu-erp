@@ -1,10 +1,11 @@
 import Link from "next/link";
 import { notFound } from "next/navigation";
 import { requireSuperAdminContext } from "../../../../../services/request-context";
-import { listInstitutions, getInstitutionWhatsAppConfig } from "../../../../../services/super-admin/super-admin-service";
+import { listInstitutions, getInstitutionWhatsAppConfig, getInstitutionOmnioConfig } from "../../../../../services/super-admin/super-admin-service";
 import { listInstitutionModuleStatus } from "../../../../../services/modules/module-service";
 import ModuleToggleForm from "./ModuleToggleForm";
 import WhatsAppConfigForm from "./WhatsAppConfigForm";
+import OmnioConfigForm from "./OmnioConfigForm";
 import BoardConfigForm from "./BoardConfigForm";
 import { openInstitutionAction } from "./actions";
 
@@ -12,10 +13,11 @@ export default async function InstitutionDetailPage({ params }: { params: Promis
   const { id } = await params;
   const ctx = await requireSuperAdminContext();
 
-  const [institutions, modules, whatsappConfig] = await Promise.all([
+  const [institutions, modules, whatsappConfig, omnioConfig] = await Promise.all([
     listInstitutions(ctx.session.authUserId),
     listInstitutionModuleStatus(ctx.session.authUserId, id),
     getInstitutionWhatsAppConfig(ctx.session.authUserId, id),
+    getInstitutionOmnioConfig(ctx.session.authUserId, id),
   ]);
   const institution = institutions.find((i) => i.id === id);
   if (!institution) notFound();
@@ -106,6 +108,16 @@ export default async function InstitutionDetailPage({ params }: { params: Promis
           <BoardConfigForm institutionId={id} institutionType={institution.type} board={institution.board} />
         </section>
       ) : null}
+
+      <section className="rounded-card border bg-white p-5">
+        <h2 className="mb-1 text-sm font-semibold text-[var(--heading)]">WhatsApp (OmnioSuite)</h2>
+        <p className="mb-4 text-xs text-zinc-500">
+          Attendance absent / late alerts to parents, sent through this institution&apos;s own OmnioSuite account
+          (Meta&apos;s official WhatsApp platform). Create a secret API key in OmnioSuite under Dashboard → Developer →
+          API Keys. When a key is saved here it is used instead of GREEN-API below.
+        </p>
+        <OmnioConfigForm institutionId={id} {...omnioConfig} />
+      </section>
 
       <section className="rounded-card border bg-white p-5">
         <h2 className="mb-1 text-sm font-semibold text-[var(--heading)]">WhatsApp (GREEN-API)</h2>

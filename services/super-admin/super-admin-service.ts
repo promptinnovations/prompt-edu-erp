@@ -27,6 +27,8 @@ import { recordPlatformAudit } from "../audit/audit-service";
 import { getAuthService } from "../auth/auth-service";
 import { RESERVED_INSTITUTION_CODES } from "./reserved-codes";
 import { PALETTE_IDS, DEFAULT_PALETTE_ID } from "../branding/palettes";
+import { submitOmnioTemplate } from "../notification/omnio-whatsapp-provider";
+import { effectiveTemplate, toOfficialTemplateBody, OFFICIAL_TEMPLATE_SAMPLES } from "../../modules/attendance/alert-templates";
 
 export { RESERVED_INSTITUTION_CODES };
 
@@ -241,6 +243,109 @@ export async function updateInstitutionWhatsAppConfig(
       actorUserId: callerUserId, institutionId, action: "update", entityType: "institutions",
       entityId: institutionId, after: { whatsappConfigured: !!(data.idInstance && data.apiTokenInstance) },
     });
+  });
+}
+
+// ---------------------------------------------------------------------------
+// WhatsApp via OmnioSuite (Meta's official platform) - one OmnioSuite account
+// per institution. The secret key is never sent back to the browser: the
+// page only learns whether one is saved and its last 4 characters.
+// ---------------------------------------------------------------------------
+export interface InstitutionOmnioConfig {
+  hasApiKey: boolean;
+  apiKeyLast4: string | null;
+  from: string | null;
+  absentTemplate: string | null;
+  lateTemplate: string | null;
+}
+
+export async function getInstitutionOmnioConfig(authUserId: string, institutionId: string): Promise<InstitutionOmnioConfig> {
+  return withSuperAdminContext(authUserId, async (scoped) => {
+    const { rows } = await scoped.query<{ api_key: string | null; from_number: string | null; absent: string | null; late: string | null }>(
+      `select whatsapp_omnio_api_key as api_key, whatsapp_omnio_from as from_number,
+              whatsapp_omnio_absent_template as absent, whatsapp_omnio_late_template as late
+         from institutions where id = $1`,
+      [institutionId]
+    );
+    const key = rows[0]?.api_key ?? null;
+    return {
+      hasApiKey: Boolean(key),
+      apiKeyLast4: key ? key.slice(-4) : null,
+      from: rows[0]?.from_number ?? null,
+      absentTemplate: rows[0]?.absent ?? null,
+      lateTemplate: rows[0]?.late ?? null,
+    };
+  });
+}
+
+const updateOmnioConfigSchema = z.object({
+  /** null/empty = keep the saved key. */
+  apiKey: z.string().trim().max(300).nullable(),
+  removeApiKey: z.boolean().default(false),
+  from: z.string().trim().max(64).nullable(),
+  absentTemplate: z.string().trim().max(512).nullable(),
+  lateTemplate: z.string().trim().max(512).nullable(),
+});
+
+export async function updateInstitutionOmnioConfig(
+  authUserId: string, institutionId: string, input: z.input<typeof updateOmnioConfigSchema>
+): Promise<void> {
+  const data = updateOmnioConfigSchema.parse(input);
+  if (data.apiKey && !/^sandesh_(live|test)_/.test(data.apiKey)) {
+    throw new Error("That does not look like an OmnioSuite secret key. It starts with sandesh_live_ (or sandesh_test_ for testing).");
+  }
+  return withSuperAdminContext(authUserId, async (scoped, callerUserId) => {
+    await scoped.query(
+      `update institutions
+          set whatsapp_omnio_api_key = case when $1 then null when $2::text is not null then $2 else whatsapp_omnio_api_key end,
+              whatsapp_omnio_from = $3, whatsapp_omnio_absent_template = $4, whatsapp_omnio_late_template = $5,
+              updated_at = now()
+        where id = $6`,
+      [data.removeApiKey, data.apiKey || null, data.from || null, data.absentTemplate || null, data.lateTemplate || null, institutionId]
+    );
+    await recordPlatformAudit(scoped, {
+      actorUserId: callerUserId, institutionId, action: "update", entityType: "institutions",
+      entityId: institutionId, after: { omnioKeyChanged: Boolean(data.apiKey) || data.removeApiKey, omnioFrom: data.from || null },
+    });
+  });
+}
+
+/** Sends this institution's Absence and Late wording (Attendance page ->
+ *  message templates, or the built-in wording) to Meta for approval through
+ *  OmnioSuite, and saves the slugs it answers with. Approval itself takes
+ *  minutes to a day; until then sending is refused by Meta. */
+export async function submitInstitutionAttendanceTemplates(
+  authUserId: string, institutionId: string
+): Promise<Array<{ kind: "absent" | "late"; ok: boolean; slug?: string; status?: string; error?: string }>> {
+  return withSuperAdminContext(authUserId, async (scoped, callerUserId) => {
+    const { rows } = await scoped.query<{ api_key: string | null; from_number: string | null; absent: string | null; late: string | null }>(
+      `select whatsapp_omnio_api_key as api_key, whatsapp_omnio_from as from_number,
+              attendance_absent_template as absent, attendance_late_template as late
+         from institutions where id = $1`,
+      [institutionId]
+    );
+    const r = rows[0];
+    if (!r?.api_key) throw new Error("Save the OmnioSuite API key first.");
+    const credentials = { apiKey: r.api_key, from: r.from_number };
+    const out: Array<{ kind: "absent" | "late"; ok: boolean; slug?: string; status?: string; error?: string }> = [];
+    for (const kind of ["absent", "late"] as const) {
+      const { body, error } = toOfficialTemplateBody(effectiveTemplate(kind, { absent: r.absent, late: r.late }));
+      if (error) { out.push({ kind, ok: false, error }); continue; }
+      const used = Object.fromEntries(Object.entries(OFFICIAL_TEMPLATE_SAMPLES).filter(([k]) => body.includes(`{{ ${k} }}`)));
+      const result = await submitOmnioTemplate(credentials, { name: `attendance_${kind}_alert`, body, samples: used });
+      if (result.ok && result.slug) {
+        await scoped.query(
+          `update institutions set ${kind === "absent" ? "whatsapp_omnio_absent_template" : "whatsapp_omnio_late_template"} = $1, updated_at = now() where id = $2`,
+          [result.slug, institutionId]
+        );
+      }
+      out.push({ kind, ...result });
+    }
+    await recordPlatformAudit(scoped, {
+      actorUserId: callerUserId, institutionId, action: "update", entityType: "institutions",
+      entityId: institutionId, after: { omnioTemplatesSubmitted: out.map((o) => ({ kind: o.kind, ok: o.ok, status: o.status ?? null })) },
+    });
+    return out;
   });
 }
 

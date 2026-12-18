@@ -17,6 +17,13 @@ import { z } from "zod";
 import { getDbClient } from "../../services/db/client";
 import { recordAudit } from "../../services/audit/audit-service";
 import { notifyUser } from "../../services/notification/notification-service";
+import { getWhatsAppProvider, type GreenApiCredentials, type WhatsAppProvider } from "../../services/notification/whatsapp-provider";
+import { sendOmnioTemplate, type OmnioCredentials } from "../../services/notification/omnio-whatsapp-provider";
+import type { DbClient } from "../../services/db/client";
+import {
+  renderAlertTemplate, effectiveTemplate, toWhatsAppDigits, officialTemplateVariables,
+  DEFAULT_ABSENT_TEMPLATE, DEFAULT_LATE_TEMPLATE, type AlertKind,
+} from "./alert-templates";
 import { sortWithinDivision, sortRoster, sortClasses } from "../../services/academic/roster-order";
 
 export interface AttendanceStatusRecord {
@@ -435,73 +442,225 @@ export interface AttendanceAlertCandidate {
   studentName: string;
   admissionNumber: string;
   statusLabel: string;
+  statusCode: string;
   countsAsPresent: boolean;
   isLate: boolean;
   lateMinutes: number | null;
-  /** null when the student has no linked portal login (see
-   *  modules/portal/service.ts's createStudentLoginAccount — the login's
-   *  password IS the parent's phone number, so users.phone doubles as the
-   *  parent contact number for messaging). No phone means this row can be
-   *  previewed but not sent. */
+  /** "absent" when the status does not count as present, otherwise "late". */
+  kind: AlertKind;
+  /** The parent's number: the primary parent's phone, else any parent's,
+   *  else the student's own contact phone, else the student login's phone
+   *  (that login's password is the parent's phone - see
+   *  modules/portal/service.ts). null means nothing can be sent. */
   phone: string | null;
+  /** phone in the digits form WhatsApp wants (country code, no "+"). */
+  waNumber: string | null;
+  /** Ticked by default in the review list: has a phone, was not already
+   *  messaged for this day, and is a plain absence or late coming (an
+   *  "On Leave" student is listed but left unticked). */
+  selectedByDefault: boolean;
+  /** "sent" / "manual" when this parent was already messaged for this day. */
+  alreadySent: "sent" | "manual" | null;
   defaultMessage: string;
 }
 
-/** Builds the preview list — every student marked absent or late for this
- *  class/section/date, with a ready-to-edit default WhatsApp message per
- *  row. Read-only; sends nothing (see sendAttendanceAlerts() below for the
- *  confirm step). */
+export interface AttendanceAlertTemplates { absent: string | null; late: string | null; schoolName: string }
+
+export async function getAttendanceAlertTemplates(institutionId: string, authUserId: string): Promise<AttendanceAlertTemplates> {
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const { rows } = await scoped.query<{ absent: string | null; late: string | null; name: string }>(
+      "select attendance_absent_template as absent, attendance_late_template as late, name from institutions where id = $1",
+      [institutionId]
+    );
+    return { absent: rows[0]?.absent ?? null, late: rows[0]?.late ?? null, schoolName: rows[0]?.name ?? "" };
+  });
+}
+
+const templatesSchema = z.object({
+  absent: z.string().max(1000).nullable(),
+  late: z.string().max(1000).nullable(),
+});
+
+/** Saves the institution's own wording. An empty box goes back to the
+ *  built-in wording (stored as null). */
+export async function updateAttendanceAlertTemplates(
+  institutionId: string, authUserId: string, userId: string, input: z.infer<typeof templatesSchema>
+): Promise<void> {
+  const data = templatesSchema.parse(input);
+  // The standard wording is stored as "nothing", so a later change to the
+  // standard wording reaches schools that never customised theirs.
+  const absentText = data.absent?.trim() || null;
+  const lateText = data.late?.trim() || null;
+  const absent = absentText === DEFAULT_ABSENT_TEMPLATE ? null : absentText;
+  const late = lateText === DEFAULT_LATE_TEMPLATE ? null : lateText;
+  const db = await getDbClient();
+  await db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    await scoped.query(
+      "update institutions set attendance_absent_template = $1, attendance_late_template = $2, updated_at = now() where id = $3",
+      [absent, late, institutionId]
+    );
+    await recordAudit(scoped, {
+      institutionId, userId, action: "update", module: "attendance", entityType: "institutions", entityId: institutionId,
+      after: { attendanceAbsentTemplate: absent, attendanceLateTemplate: late },
+    });
+  });
+}
+
+/** How this institution's alerts go out:
+ *  - "omnio": OmnioSuite (Meta's official platform). Sends the approved
+ *    Absence / Late templates; the wording cannot be changed per message.
+ *  - "green_api": GREEN-API (the school's own paired number). Sends the
+ *    message text exactly as the teacher confirmed it.
+ *  - "none": nothing set up. The teacher taps "Open WhatsApp" per parent. */
+export type AlertSendMode = "omnio" | "green_api" | "none";
+
+interface AlertSender {
+  mode: AlertSendMode;
+  omnio?: { credentials: OmnioCredentials; absentSlug: string | null; lateSlug: string | null };
+  green?: WhatsAppProvider;
+}
+
+async function loadAlertSender(scoped: DbClient, institutionId: string): Promise<AlertSender> {
+  const { rows } = await scoped.query<{
+    id_instance: string | null; token_instance: string | null;
+    omnio_key: string | null; omnio_from: string | null; omnio_absent: string | null; omnio_late: string | null;
+  }>(
+    `select whatsapp_green_api_id_instance as id_instance, whatsapp_green_api_token_instance as token_instance,
+            whatsapp_omnio_api_key as omnio_key, whatsapp_omnio_from as omnio_from,
+            whatsapp_omnio_absent_template as omnio_absent, whatsapp_omnio_late_template as omnio_late
+       from institutions where id = $1`,
+    [institutionId]
+  );
+  const r = rows[0];
+  if (r?.omnio_key) {
+    return {
+      mode: "omnio",
+      omnio: {
+        credentials: { apiKey: r.omnio_key, from: r.omnio_from },
+        absentSlug: r.omnio_absent?.trim() || null,
+        lateSlug: r.omnio_late?.trim() || null,
+      },
+    };
+  }
+  const green: GreenApiCredentials | null = r?.id_instance && r?.token_instance
+    ? { idInstance: r.id_instance, apiTokenInstance: r.token_instance, apiUrl: process.env.GREEN_API_URL ?? null }
+    : null;
+  const provider = getWhatsAppProvider(green);
+  return provider.isConfigured ? { mode: "green_api", green: provider } : { mode: "none" };
+}
+
+export interface AlertSendSetup {
+  mode: AlertSendMode;
+  /** OmnioSuite only: which approved templates are filled in. */
+  absentTemplateReady: boolean;
+  lateTemplateReady: boolean;
+}
+
+/** What the review list should offer: automatic sending (and with which
+ *  service) or the one-tap route. */
+export async function getAlertSendSetup(institutionId: string, authUserId: string): Promise<AlertSendSetup> {
+  const db = await getDbClient();
+  return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const sender = await loadAlertSender(scoped, institutionId);
+    return {
+      mode: sender.mode,
+      absentTemplateReady: sender.mode !== "omnio" || Boolean(sender.omnio?.absentSlug),
+      lateTemplateReady: sender.mode !== "omnio" || Boolean(sender.omnio?.lateSlug),
+    };
+  });
+}
+
+// The parent's number, best source first (see AttendanceAlertCandidate.phone).
+const PARENT_PHONE_SQL = `coalesce(
+  (select nullif(trim(p.phone), '') from student_parents sp join parents p on p.id = sp.parent_id
+    where sp.student_id = s.id and nullif(trim(p.phone), '') is not null
+    order by sp.is_primary_contact desc limit 1),
+  nullif(trim(s.contact_phone), ''),
+  nullif(trim(u.phone), '')
+)`;
+
+/** Builds the review list: every student marked absent or late for this
+ *  class/division/date, with the message filled in from the institution's
+ *  template. Read-only; sends nothing. */
 export async function getAttendanceAlertCandidates(
   institutionId: string, authUserId: string, classId: string, sectionId: string, date: string
 ): Promise<AttendanceAlertCandidate[]> {
   const db = await getDbClient();
   return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
-    const { rows: instRows } = await scoped.query<{ name: string }>("select name from institutions limit 1");
-    const institutionName = instRows[0]?.name ?? "your institution";
+    const { rows: instRows } = await scoped.query<{ name: string; absent: string | null; late: string | null }>(
+      `select name, attendance_absent_template as absent, attendance_late_template as late
+         from institutions where id = $1`,
+      [institutionId]
+    );
+    const institutionName = instRows[0]?.name ?? "the school";
+    const templates = { absent: instRows[0]?.absent ?? null, late: instRows[0]?.late ?? null };
+    const { rows: classRows } = await scoped.query<{ label: string }>(
+      `select c.name || ' ' || sec.name as label from classes c join sections sec on sec.class_id = c.id
+        where c.id = $1 and sec.id = $2`,
+      [classId, sectionId]
+    );
+    const className = classRows[0]?.label ?? "";
 
     const { rows: rawRows } = await scoped.query<{
       student_id: string; student_name: string; admission_number: string; roll_number: number | null; gender: string | null;
-      status_label: string; counts_as_present: boolean; is_late: boolean; late_minutes: number | null;
-      phone: string | null;
+      status_label: string; status_code: string; counts_as_present: boolean; is_late: boolean; late_minutes: number | null;
+      phone: string | null; already_sent: "sent" | "manual" | null;
     }>(
       `select s.id as student_id, s.full_name as student_name, s.admission_number, se.roll_number, s.gender,
-              ast.label as status_label, ast.counts_as_present, coalesce(ar.is_late, false) as is_late,
-              ar.late_minutes, u.phone
+              ast.label as status_label, ast.code as status_code, ast.counts_as_present,
+              coalesce(ar.is_late, false) as is_late, ar.late_minutes,
+              ${PARENT_PHONE_SQL} as phone,
+              (select l.status from attendance_alert_log l
+                where l.student_id = s.id and l.date = ar.date
+                  and l.kind = case when ast.counts_as_present then 'late' else 'absent' end
+                  and l.status in ('sent', 'manual')
+                order by l.created_at desc limit 1) as already_sent
          from attendance_records ar
          join students s on s.id = ar.student_id
          join attendance_statuses ast on ast.id = ar.status_id
          left join users u on u.id = s.user_id
          left join student_enrollments se on se.student_id = s.id and se.class_id = ar.class_id and se.section_id = ar.section_id and se.status = 'active'
-        where ar.class_id = $1 and ar.section_id = $2 and ar.date = $3
-          and (ast.counts_as_present = false or coalesce(ar.is_late, false) = true)`,
+        where ar.class_id = $1 and ar.section_id = $2 and ar.date = $3::date
+          and (ast.counts_as_present = false or coalesce(ar.is_late, false) = true or ast.code = 'late')`,
       [classId, sectionId, date]
     );
     const rows = sortWithinDivision(rawRows.map((r) => ({ ...r, full_name: r.student_name })));
+    const countryCode = process.env.WHATSAPP_DEFAULT_COUNTRY_CODE ?? "91";
 
     return rows.map((r): AttendanceAlertCandidate => {
-      const defaultMessage = !r.counts_as_present
-        ? `Dear Parent, ${r.student_name} was marked ABSENT today (${date}) at ${institutionName}. Please contact the class teacher if this is unexpected.`
-        : `Dear Parent, ${r.student_name} arrived LATE${r.late_minutes ? ` (${r.late_minutes} min)` : ""} today (${date}) at ${institutionName}.`;
+      const kind: AlertKind = r.counts_as_present ? "late" : "absent";
+      const plainCase = kind === "late" || r.status_code === "absent";
       return {
         studentId: r.student_id,
         studentName: r.student_name,
         admissionNumber: r.admission_number,
         statusLabel: r.status_label,
+        statusCode: r.status_code,
         countsAsPresent: r.counts_as_present,
-        isLate: r.is_late,
+        isLate: r.is_late || r.status_code === "late",
         lateMinutes: r.late_minutes,
+        kind,
         phone: r.phone,
-        defaultMessage,
+        waNumber: r.phone ? toWhatsAppDigits(r.phone, countryCode) : null,
+        selectedByDefault: Boolean(r.phone) && !r.already_sent && plainCase,
+        alreadySent: r.already_sent ?? null,
+        defaultMessage: renderAlertTemplate(effectiveTemplate(kind, templates), {
+          student: r.student_name, className, date, school: institutionName, lateMinutes: r.late_minutes,
+        }),
       };
     });
   });
 }
 
 const sendAlertsSchema = z.object({
+  classId: z.string().uuid(),
+  sectionId: z.string().uuid(),
+  date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   alerts: z.array(z.object({
     studentId: z.string().uuid(),
-    message: z.string().min(1).max(1000),
-  })).min(1),
+    message: z.string().trim().min(1).max(1000),
+  })).min(1).max(200),
 });
 
 export interface SendAttendanceAlertsResult {
@@ -510,43 +669,106 @@ export interface SendAttendanceAlertsResult {
   reason?: string;
 }
 
-/** The confirm step — sends exactly the (possibly hand-edited) alerts the
- *  caller submits, one WhatsApp notifyUser() call per student, via each
- *  student's own linked users row (§D.6 follow-up "confirm, whatsapp
- *  message will be sent"). Students with no portal login (no linked
- *  users.id) are skipped with an explicit reason rather than silently
- *  dropped, so the UI can show exactly which alerts didn't go out and why. */
+/** Looks up, on the server, the student's absent/late kind for that day and
+ *  the parent's phone - neither is ever taken from the browser. */
+async function loadAlertTarget(scoped: DbClient, studentId: string, date: string, classId: string, sectionId: string): Promise<{ kind: AlertKind; phone: string | null; studentName: string; lateMinutes: number | null } | null> {
+  const { rows } = await scoped.query<{ counts_as_present: boolean; is_late: boolean; code: string; phone: string | null; full_name: string; late_minutes: number | null }>(
+    `select ast.counts_as_present, coalesce(ar.is_late, false) as is_late, ast.code, ${PARENT_PHONE_SQL} as phone,
+            s.full_name, ar.late_minutes
+       from attendance_records ar
+       join students s on s.id = ar.student_id
+       join attendance_statuses ast on ast.id = ar.status_id
+       left join users u on u.id = s.user_id
+      where ar.student_id = $1 and ar.date = $2::date and ar.class_id = $3 and ar.section_id = $4`,
+    [studentId, date, classId, sectionId]
+  );
+  const r = rows[0];
+  if (!r) return null;
+  if (r.counts_as_present && !r.is_late && r.code !== "late") return null; // present and on time: nothing to send
+  return { kind: r.counts_as_present ? "late" : "absent", phone: r.phone, studentName: r.full_name, lateMinutes: r.late_minutes };
+}
+
+/** The confirm step: sends exactly the (possibly edited) messages the
+ *  teacher confirmed, from the institution's own WhatsApp number, and logs
+ *  each one. Refuses when automatic sending is not set up - the page then
+ *  offers the one-tap "Open WhatsApp" route instead. */
 export async function sendAttendanceAlerts(
   institutionId: string, authUserId: string, userId: string, input: z.infer<typeof sendAlertsSchema>
 ): Promise<SendAttendanceAlertsResult[]> {
   const data = sendAlertsSchema.parse(input);
   const db = await getDbClient();
   return db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const sender = await loadAlertSender(scoped, institutionId);
+    if (sender.mode === "none") {
+      throw new Error("Automatic WhatsApp sending is not set up for this institution yet. Use \"Open WhatsApp\" next to each name instead.");
+    }
+    // OmnioSuite fills the approved template on its side, so it needs the
+    // pieces (name, class, date, school) rather than finished text.
+    const { rows: ctxRows } = await scoped.query<{ school: string; class_name: string | null }>(
+      `select i.name as school,
+              (select c.name || ' ' || sec.name from classes c join sections sec on sec.class_id = c.id
+                where c.id = $2 and sec.id = $3) as class_name
+         from institutions i where i.id = $1`,
+      [institutionId, data.classId, data.sectionId]
+    );
+    const school = ctxRows[0]?.school ?? "";
+    const className = ctxRows[0]?.class_name ?? "";
     const results: SendAttendanceAlertsResult[] = [];
     for (const alert of data.alerts) {
-      const { rows } = await scoped.query<{ user_id: string | null }>(
-        "select user_id from students where id = $1", [alert.studentId]
-      );
-      const studentUserId = rows[0]?.user_id ?? null;
-      if (!studentUserId) {
-        results.push({ studentId: alert.studentId, ok: false, reason: "No portal login (and phone number) on file for this student." });
+      const target = await loadAlertTarget(scoped, alert.studentId, data.date, data.classId, data.sectionId);
+      if (!target) {
+        results.push({ studentId: alert.studentId, ok: false, reason: "Not marked absent or late for this day." });
         continue;
       }
-      await notifyUser(institutionId, authUserId, studentUserId, {
-        type: "attendance_alert",
-        title: "Attendance alert",
-        body: alert.message,
-        channels: ["whatsapp"],
-        relatedEntityType: "students",
-        relatedEntityId: alert.studentId,
-      }, scoped);
-      results.push({ studentId: alert.studentId, ok: true });
+      if (!target.phone) {
+        results.push({ studentId: alert.studentId, ok: false, reason: "No parent phone number on file." });
+        continue;
+      }
+      let sent: { ok: boolean; error?: string };
+      if (sender.mode === "omnio") {
+        const slug = target.kind === "absent" ? sender.omnio!.absentSlug : sender.omnio!.lateSlug;
+        if (!slug) {
+          results.push({ studentId: alert.studentId, ok: false, reason: `The ${target.kind === "absent" ? "Absence" : "Late"} template is not approved and saved yet.` });
+          continue;
+        }
+        sent = await sendOmnioTemplate(
+          sender.omnio!.credentials, target.phone, slug,
+          officialTemplateVariables({ student: target.studentName, className, date: data.date, school, lateMinutes: target.lateMinutes }),
+          `att-${alert.studentId}-${data.date}-${target.kind}-${Date.now()}`
+        );
+      } else {
+        sent = await sender.green!.sendMessage(target.phone, alert.message);
+      }
+      await scoped.query(
+        `insert into attendance_alert_log (institution_id, student_id, date, kind, phone, status, error, sent_by)
+         values ($1, $2, $3::date, $4, $5, $6, $7, $8)`,
+        [institutionId, alert.studentId, data.date, target.kind, target.phone, sent.ok ? "sent" : "failed", sent.ok ? null : (sent.error ?? "Send failed").slice(0, 500), userId]
+      );
+      results.push(sent.ok ? { studentId: alert.studentId, ok: true } : { studentId: alert.studentId, ok: false, reason: "WhatsApp did not accept the message. Try again, or use Open WhatsApp." });
     }
     await recordAudit(scoped, {
       institutionId, userId, action: "send_alerts", module: "attendance", entityType: "attendance_records",
-      entityId: null, after: { count: data.alerts.length, sent: results.filter((r) => r.ok).length },
+      entityId: null, after: { date: data.date, count: data.alerts.length, sent: results.filter((r) => r.ok).length },
     });
     return results;
+  });
+}
+
+/** Records that the teacher opened WhatsApp on their own phone for this
+ *  parent (the free, one-tap route), so the list shows it as done. */
+export async function logManualAttendanceAlert(
+  institutionId: string, authUserId: string, userId: string, input: { studentId: string; date: string; classId: string; sectionId: string }
+): Promise<void> {
+  const data = z.object({ studentId: z.string().uuid(), classId: z.string().uuid(), sectionId: z.string().uuid(), date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/) }).parse(input);
+  const db = await getDbClient();
+  await db.withInstitutionContext({ institutionId, authUserId }, async (scoped) => {
+    const target = await loadAlertTarget(scoped, data.studentId, data.date, data.classId, data.sectionId);
+    if (!target) return;
+    await scoped.query(
+      `insert into attendance_alert_log (institution_id, student_id, date, kind, phone, status, sent_by)
+       values ($1, $2, $3::date, $4, $5, 'manual', $6)`,
+      [institutionId, data.studentId, data.date, target.kind, target.phone, userId]
+    );
   });
 }
 

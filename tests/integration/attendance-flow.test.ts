@@ -21,7 +21,9 @@ import {
   getStudentAttendanceSummary, applyForLeave, listLeaveApplications, reviewLeaveApplication,
   getAttendanceAlertCandidates, sendAttendanceAlerts, isClassTeacherOfStudent, canReviewLeaveApplication,
   getDailyAttendanceOverview, listLeaveApplicationsForClassOnDate,
+  getAlertSendSetup, getAttendanceAlertTemplates, updateAttendanceAlertTemplates, logManualAttendanceAlert,
 } from "../../modules/attendance/service";
+import { DEFAULT_LATE_TEMPLATE } from "../../modules/attendance/alert-templates";
 
 let institutionA: string;
 let institutionB: string;
@@ -210,8 +212,7 @@ describe("Attendance alerts (§D.6 follow-up: absentee/late-coming WhatsApp prev
   it("getAttendanceAlertCandidates() only returns absent/late students, with phone resolved from a linked portal login", async () => {
     // student1 gets a portal login (and therefore a phone, via
     // set_login_credentials — mirrors createStudentLoginAccount's real
-    // shape) so it can be an alert TARGET; student2 stays login-less on
-    // purpose, to exercise the "no phone on file" branch below.
+    // shape); student2 stays login-less on purpose, for the "no phone" case.
     const provisioned = await provisionStudentPortalAccount(institutionA, adminAuth, adminUserId, {
       studentId: student1, email: "student1-alerts@att-a.example", fullName: "Student One",
     });
@@ -221,17 +222,20 @@ describe("Attendance alerts (§D.6 follow-up: absentee/late-coming WhatsApp prev
       await scoped.query("select set_login_credentials($1, null, $2)", [student1UserId, "9999900001"]);
     });
 
-    // DAY1 already has student1=present, student2=late (15 min) from the
-    // earlier describe block — exactly one alert candidate expected.
+    // DAY1 already has student1=present, student2=late (15 min).
     const candidates = await getAttendanceAlertCandidates(institutionA, adminAuth, classId, sectionId, DAY1);
     expect(candidates).toHaveLength(1);
     expect(candidates[0].studentId).toBe(student2);
+    expect(candidates[0].kind).toBe("late");
     expect(candidates[0].isLate).toBe(true);
-    expect(candidates[0].phone).toBeNull(); // student2 has no portal login
+    expect(candidates[0].phone).toBeNull();
+    expect(candidates[0].selectedByDefault).toBe(false); // nothing to send to
     expect(candidates[0].defaultMessage).toMatch(/LATE/);
+    expect(candidates[0].defaultMessage).toMatch(/by 15 minutes/);
+    expect(candidates[0].defaultMessage).toMatch(/Grade 4 A/);
   });
 
-  it("marking student1 absent produces a candidate with its resolved phone number", async () => {
+  it("marking student1 absent produces a ticked candidate with its phone and WhatsApp number", async () => {
     await markAttendance(institutionA, teacherAuth, teacherUserId, {
       classId, sectionId, date: DAY3,
       entries: [
@@ -242,23 +246,104 @@ describe("Attendance alerts (§D.6 follow-up: absentee/late-coming WhatsApp prev
     const candidates = await getAttendanceAlertCandidates(institutionA, adminAuth, classId, sectionId, DAY3);
     expect(candidates).toHaveLength(1);
     expect(candidates[0].studentId).toBe(student1);
-    expect(candidates[0].countsAsPresent).toBe(false);
+    expect(candidates[0].kind).toBe("absent");
     expect(candidates[0].phone).toBe("9999900001");
+    expect(candidates[0].waNumber).toBe("919999900001");
+    expect(candidates[0].selectedByDefault).toBe(true);
+    expect(candidates[0].alreadySent).toBeNull();
     expect(candidates[0].defaultMessage).toMatch(/ABSENT/);
   });
 
-  it("sendAttendanceAlerts() sends for a student with a linked phone, and reports (not throws) for one without", async () => {
-    const results = await sendAttendanceAlerts(institutionA, adminAuth, adminUserId, {
-      alerts: [
-        { studentId: student1, message: "Test alert for student1" },
-        { studentId: student2, message: "Test alert for student2" },
-      ],
+  it("a parent's phone (primary contact) is preferred over the student login's phone", async () => {
+    const db = await getDbClient();
+    await db.withInstitutionContext({ institutionId: institutionA, authUserId: adminAuth }, async (scoped) => {
+      const { rows } = await scoped.query<{ id: string }>(
+        "insert into parents (institution_id, full_name, phone) values ($1, 'Parent One', '9888800002') returning id", [institutionA]
+      );
+      await scoped.query(
+        "insert into student_parents (institution_id, student_id, parent_id, relationship, is_primary_contact) values ($1, $2, $3, 'father', true)",
+        [institutionA, student1, rows[0].id]
+      );
     });
-    const r1 = results.find((r) => r.studentId === student1)!;
-    const r2 = results.find((r) => r.studentId === student2)!;
-    expect(r1.ok).toBe(true);
-    expect(r2.ok).toBe(false);
-    expect(r2.reason).toMatch(/No portal login/);
+    const candidates = await getAttendanceAlertCandidates(institutionA, adminAuth, classId, sectionId, DAY3);
+    expect(candidates[0].phone).toBe("9888800002");
+  });
+
+  it("the institution's own Absence template is used for the message", async () => {
+    await updateAttendanceAlertTemplates(institutionA, adminAuth, adminUserId, {
+      absent: "Assalamu alaikum. {student} of {class} is absent on {date}. - {school}",
+      late: null,
+    });
+    const templates = await getAttendanceAlertTemplates(institutionA, adminAuth);
+    expect(templates.absent).toMatch(/Assalamu/);
+    expect(templates.late).toBeNull();
+    const candidates = await getAttendanceAlertCandidates(institutionA, adminAuth, classId, sectionId, DAY3);
+    expect(candidates[0].defaultMessage).toMatch(/^Assalamu alaikum\. Student One of Grade 4 A is absent on \d+ Jun 2026\./);
+    // Saving the standard wording stores "nothing" (so it follows future changes).
+    await updateAttendanceAlertTemplates(institutionA, adminAuth, adminUserId, { absent: templates.absent, late: DEFAULT_LATE_TEMPLATE });
+    expect((await getAttendanceAlertTemplates(institutionA, adminAuth)).late).toBeNull();
+  });
+
+  it("sendAttendanceAlerts() refuses when automatic sending is not set up (the one-tap route is used instead)", async () => {
+    expect((await getAlertSendSetup(institutionA, adminAuth)).mode).toBe("none");
+    await expect(sendAttendanceAlerts(institutionA, adminAuth, adminUserId, {
+      classId, sectionId, date: DAY3, alerts: [{ studentId: student1, message: "x" }],
+    })).rejects.toThrow(/not set up/);
+  });
+
+  it("with OmnioSuite set up, sends the approved template to the parent and marks it as already sent", async () => {
+    const db = await getDbClient();
+    await db.withInstitutionContext({ institutionId: institutionA, authUserId: adminAuth }, async (scoped) => {
+      await scoped.query(
+        `update institutions set whatsapp_omnio_api_key = 'sandesh_test_abc', whatsapp_omnio_absent_template = 'attendance-absent-alert'
+          where id = $1`, [institutionA]
+      );
+    });
+    const setup = await getAlertSendSetup(institutionA, adminAuth);
+    expect(setup).toEqual({ mode: "omnio", absentTemplateReady: true, lateTemplateReady: false });
+
+    const calls: Array<{ url: string; body: Record<string, unknown>; auth: string }> = [];
+    const realFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string, init: RequestInit) => {
+      calls.push({ url: String(url), body: JSON.parse(String(init.body)), auth: String((init.headers as Record<string, string>).Authorization) });
+      return new Response(JSON.stringify({ data: { id: "dl_1", status: "sent" } }), { status: 201 });
+    }) as typeof fetch;
+    try {
+      const results = await sendAttendanceAlerts(institutionA, adminAuth, adminUserId, {
+        classId, sectionId, date: DAY3,
+        alerts: [
+          { studentId: student1, message: "edited text is ignored for official templates" },
+          { studentId: student2, message: "student2 is present on DAY3" },
+        ],
+      });
+      expect(results.find((r) => r.studentId === student1)).toEqual({ studentId: student1, ok: true });
+      expect(results.find((r) => r.studentId === student2)?.ok).toBe(false);
+    } finally {
+      globalThis.fetch = realFetch;
+    }
+    expect(calls).toHaveLength(1);
+    expect(calls[0].url).toMatch(/\/whatsapp\/messages$/);
+    expect(calls[0].auth).toBe("Bearer sandesh_test_abc");
+    expect(calls[0].body).toMatchObject({
+      to: "+919888800002", type: "template",
+      template: { name: "attendance-absent-alert", variables: { student: "Student One", class: "Grade 4 A", date: "4 Jun 2026" } },
+    });
+
+    const after = await getAttendanceAlertCandidates(institutionA, adminAuth, classId, sectionId, DAY3);
+    expect(after[0].alreadySent).toBe("sent");
+    expect(after[0].selectedByDefault).toBe(false);
+  });
+
+  it("logManualAttendanceAlert() records a one-tap send; other institutions cannot see the log", async () => {
+    await logManualAttendanceAlert(institutionA, adminAuth, adminUserId, { studentId: student2, date: DAY1, classId, sectionId });
+    const candidates = await getAttendanceAlertCandidates(institutionA, adminAuth, classId, sectionId, DAY1);
+    expect(candidates[0].alreadySent).toBe("manual");
+    const adminB = await seedDemoUser(await getDbClient(), institutionB, "admin3@att-b.example", "Attendance B Admin 3");
+    const db = await getDbClient();
+    const rows = await db.withInstitutionContext({ institutionId: institutionB, authUserId: adminB.authUserId }, async (scoped) =>
+      (await scoped.query("select id from attendance_alert_log")).rows
+    );
+    expect(rows).toHaveLength(0);
   });
 
   it("class-teacher scoping: isClassTeacherOfStudent()/canReviewLeaveApplication() are false before an assignment exists, true after", async () => {

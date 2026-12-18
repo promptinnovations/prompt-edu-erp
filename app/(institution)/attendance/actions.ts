@@ -5,8 +5,10 @@ import { requireRequestContext } from "../../../services/request-context";
 import { can, requirePermission } from "../../../services/permissions/permission-service";
 import {
   markAttendance, applyForLeave, reviewLeaveApplication, getAttendanceAlertCandidates,
-  sendAttendanceAlerts, canReviewLeaveApplication, type AttendanceAlertCandidate,
+  sendAttendanceAlerts, canReviewLeaveApplication, logManualAttendanceAlert, updateAttendanceAlertTemplates,
+  type AttendanceAlertCandidate, type SendAttendanceAlertsResult,
 } from "../../../modules/attendance/service";
+import { getTeacherClassScope, scopeIncludesSection } from "../../../services/scope/teacher-scope-service";
 import { getOwnStaffId } from "../../../modules/mentoring/service";
 import { markOwnStaffAttendance } from "../../../modules/staff/service";
 
@@ -21,6 +23,7 @@ export async function markAttendanceAction(
   const date = String(formData.get("date") ?? "");
   try {
     requirePermission(ctx.permissions, "attendance.enter");
+    await requireSectionInScope(ctx, classId, sectionId);
     const studentIds = formData.getAll("studentId").map(String);
     const entries = studentIds.map((studentId) => ({
       studentId,
@@ -45,24 +48,80 @@ export async function markAttendanceAction(
   }
 }
 
-export async function sendAttendanceAlertsAction(
-  _prevState: { error: string | null; sent?: number; skipped?: number },
-  formData: FormData
-) {
+/** A teacher without the institution-wide attendance.edit permission may
+ *  only work with their own assigned classes (same rule the page uses). */
+async function requireSectionInScope(
+  ctx: Awaited<ReturnType<typeof requireRequestContext>>, classId: string, sectionId: string
+): Promise<void> {
+  if (can(ctx.permissions, "attendance.edit")) return;
+  const scope = await getTeacherClassScope(ctx.institutionId!, ctx.session.authUserId, ctx.userId);
+  if (!scope.classIds.has(classId) || !scopeIncludesSection(scope, classId, sectionId)) {
+    throw new Error("You can only send alerts for your own class.");
+  }
+}
+
+/** Opens the "send WhatsApp to parents" list again for an attendance that
+ *  is already saved (for example after an Edit). */
+export async function loadAttendanceAlertsAction(input: { classId: string; sectionId: string; date: string }): Promise<
+  { error: string | null; alerts?: AttendanceAlertCandidate[] }
+> {
   const ctx = await requireRequestContext();
   if (!ctx.institutionId) return { error: "No active institution." };
   try {
     requirePermission(ctx.permissions, "attendance.enter");
-    const studentIds = formData.getAll("alertStudentId").map(String);
-    const alerts = studentIds
-      .map((studentId) => ({ studentId, message: String(formData.get(`alertMessage_${studentId}`) ?? "") }))
-      .filter((a) => a.message.trim().length > 0);
-    if (alerts.length === 0) return { error: null, sent: 0, skipped: 0 };
-    const results = await sendAttendanceAlerts(ctx.institutionId, ctx.session.authUserId, ctx.userId, { alerts });
-    revalidatePath("/attendance");
-    return { error: null, sent: results.filter((r) => r.ok).length, skipped: results.filter((r) => !r.ok).length };
+    await requireSectionInScope(ctx, input.classId, input.sectionId);
+    const alerts = await getAttendanceAlertCandidates(ctx.institutionId, ctx.session.authUserId, input.classId, input.sectionId, input.date);
+    return { error: null, alerts };
   } catch (err) {
-    return { error: err instanceof Error ? err.message : "Failed to send attendance alerts." };
+    return { error: err instanceof Error ? err.message : "Could not load the alert list." };
+  }
+}
+
+/** Sends the confirmed messages from the institution's WhatsApp number. */
+export async function sendAttendanceAlertsAction(input: {
+  classId: string; sectionId: string; date: string; alerts: Array<{ studentId: string; message: string }>;
+}): Promise<{ error: string | null; results?: SendAttendanceAlertsResult[] }> {
+  const ctx = await requireRequestContext();
+  if (!ctx.institutionId) return { error: "No active institution." };
+  try {
+    requirePermission(ctx.permissions, "attendance.enter");
+    await requireSectionInScope(ctx, input.classId, input.sectionId);
+    if (input.alerts.length === 0) return { error: "Tick at least one name to send." };
+    const results = await sendAttendanceAlerts(ctx.institutionId, ctx.session.authUserId, ctx.userId, input);
+    return { error: null, results };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Failed to send WhatsApp alerts." };
+  }
+}
+
+/** Notes that the teacher opened WhatsApp on their own phone for a parent. */
+export async function logManualAlertAction(input: { classId: string; sectionId: string; date: string; studentId: string }): Promise<{ error: string | null }> {
+  const ctx = await requireRequestContext();
+  if (!ctx.institutionId) return { error: "No active institution." };
+  try {
+    requirePermission(ctx.permissions, "attendance.enter");
+    await requireSectionInScope(ctx, input.classId, input.sectionId);
+    await logManualAttendanceAlert(ctx.institutionId, ctx.session.authUserId, ctx.userId, input);
+    return { error: null };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Could not record the message." };
+  }
+}
+
+/** Saves the Absence / Late message templates (admin and principal). */
+export async function saveAlertTemplatesAction(_prev: { error: string | null; saved?: boolean }, formData: FormData) {
+  const ctx = await requireRequestContext();
+  if (!ctx.institutionId) return { error: "No active institution." };
+  try {
+    requirePermission(ctx.permissions, "attendance.edit");
+    await updateAttendanceAlertTemplates(ctx.institutionId, ctx.session.authUserId, ctx.userId, {
+      absent: String(formData.get("absentTemplate") ?? ""),
+      late: String(formData.get("lateTemplate") ?? ""),
+    });
+    revalidatePath("/attendance");
+    return { error: null, saved: true };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Could not save the templates." };
   }
 }
 

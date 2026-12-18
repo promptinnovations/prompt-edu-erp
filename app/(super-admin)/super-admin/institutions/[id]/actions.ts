@@ -4,7 +4,9 @@ import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { requireSuperAdminContext, setSuperAdminViewInstitution } from "../../../../../services/request-context";
 import { setInstitutionModuleEnabled } from "../../../../../services/modules/module-service";
-import { updateInstitutionWhatsAppConfig, updateInstitutionBoard } from "../../../../../services/super-admin/super-admin-service";
+import {
+  updateInstitutionWhatsAppConfig, updateInstitutionBoard, updateInstitutionOmnioConfig, submitInstitutionAttendanceTemplates,
+} from "../../../../../services/super-admin/super-admin-service";
 
 export async function toggleModuleAction(_prevState: { error: string | null }, formData: FormData) {
   const ctx = await requireSuperAdminContext();
@@ -57,4 +59,37 @@ export async function openInstitutionAction(formData: FormData) {
   const institutionId = String(formData.get("institutionId") ?? "");
   await setSuperAdminViewInstitution(institutionId);
   redirect("/dashboard");
+}
+
+export async function updateOmnioConfigAction(_prevState: { error: string | null; saved?: boolean }, formData: FormData) {
+  const ctx = await requireSuperAdminContext();
+  const institutionId = String(formData.get("institutionId") ?? "");
+  try {
+    await updateInstitutionOmnioConfig(ctx.session.authUserId, institutionId, {
+      apiKey: String(formData.get("apiKey") ?? "").trim() || null,
+      removeApiKey: formData.get("removeApiKey") === "on",
+      from: String(formData.get("from") ?? "").trim() || null,
+      absentTemplate: String(formData.get("absentTemplate") ?? "").trim() || null,
+      lateTemplate: String(formData.get("lateTemplate") ?? "").trim() || null,
+    });
+    revalidatePath(`/super-admin/institutions/${institutionId}`);
+    return { error: null, saved: true };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Failed to save OmnioSuite settings." };
+  }
+}
+
+export async function submitAttendanceTemplatesAction(
+  _prevState: { error: string | null; results?: Array<{ kind: string; ok: boolean; slug?: string; status?: string; error?: string }> },
+  formData: FormData
+) {
+  const ctx = await requireSuperAdminContext();
+  const institutionId = String(formData.get("institutionId") ?? "");
+  try {
+    const results = await submitInstitutionAttendanceTemplates(ctx.session.authUserId, institutionId);
+    revalidatePath(`/super-admin/institutions/${institutionId}`);
+    return { error: null, results };
+  } catch (err) {
+    return { error: err instanceof Error ? err.message : "Failed to submit the templates." };
+  }
 }

@@ -8,7 +8,7 @@ import { listStudents } from "../../../modules/students/service";
 import {
   listAttendanceStatuses, getAttendanceGrid, listLeaveApplications, listLeaveApplicationsForClassOnDate,
   listLeaveApplicationsForApplicant, isClassTeacherOfStudent, getDailyAttendanceOverview,
-  getInstitutionAttendanceTrend,
+  getInstitutionAttendanceTrend, getAlertSendSetup, getAttendanceAlertTemplates,
 } from "../../../modules/attendance/service";
 import { getInstitutionAttendanceTrendMonthly } from "../../../modules/analytics/service";
 import { listStaff, listStaffLeaveApplications, getOwnStaffAttendanceToday } from "../../../modules/staff/service";
@@ -19,6 +19,7 @@ import AttendanceTrendChart from "../../components/AttendanceTrendChart";
 import MonthlyAttendanceTrendChart from "../../components/MonthlyAttendanceTrendChart";
 import ClassSectionPicker from "./ClassSectionPicker";
 import AttendanceGridForm from "./AttendanceGridForm";
+import AlertTemplatesForm from "./AlertTemplatesForm";
 import LeaveApplications from "./LeaveApplications";
 import MyLeaveSection from "./MyLeaveSection";
 import MyAttendanceSection from "./MyAttendanceSection";
@@ -112,9 +113,16 @@ export default async function AttendancePage({
     redirect(`/attendance?classId=${sections[0].class_id}&sectionId=${sections[0].id}${date ? `&date=${date}` : ""}`);
   }
 
-  const grid = effectiveClassId && effectiveSectionId
-    ? await getAttendanceGrid(institutionId, authUserId, effectiveClassId, effectiveSectionId, effectiveDate)
-    : [];
+  const canEnterAttendance = can(ctx.permissions, "attendance.enter");
+  const showGrid = Boolean(effectiveClassId && effectiveSectionId);
+  const [grid, alertSetup, alertTemplates] = await Promise.all([
+    showGrid ? getAttendanceGrid(institutionId, authUserId, effectiveClassId, effectiveSectionId, effectiveDate) : Promise.resolve([]),
+    (showGrid && canEnterAttendance) || hasUnrestrictedEdit
+      ? getAlertSendSetup(institutionId, authUserId)
+      : Promise.resolve({ mode: "none" as const, absentTemplateReady: true, lateTemplateReady: true }),
+    // Only admin / principal edit the WhatsApp message templates.
+    hasUnrestrictedEdit ? getAttendanceAlertTemplates(institutionId, authUserId) : Promise.resolve(null),
+  ]);
 
   const studentNameById = new Map(students.map((s) => [s.id, s.full_name]));
   const staffNameById = new Map(staffList.map((s) => [s.id, s.full_name]));
@@ -252,7 +260,8 @@ export default async function AttendancePage({
               classId={effectiveClassId}
               sectionId={effectiveSectionId}
               date={effectiveDate}
-              canEnter={can(ctx.permissions, "attendance.enter")}
+              canEnter={canEnterAttendance}
+              alertSetup={alertSetup}
             />
           </div>
         ) : (
@@ -263,6 +272,21 @@ export default async function AttendancePage({
           </p>
         )}
       </section>
+
+      {alertTemplates ? (
+        <section id="whatsapp-templates" className="rounded-card border bg-white p-5">
+          <details>
+            <summary className="cursor-pointer text-sm font-semibold text-[var(--heading)]">WhatsApp message templates (absence &amp; late coming)</summary>
+            <p className="mb-3 mt-1 text-xs text-zinc-500">
+              The message parents get when their child is marked absent or late. Teachers check the names before anything is sent.
+            </p>
+            <AlertTemplatesForm
+              absent={alertTemplates.absent} late={alertTemplates.late} schoolName={alertTemplates.schoolName}
+              usesOfficialTemplates={alertSetup.mode === "omnio"}
+            />
+          </details>
+        </section>
+      ) : null}
 
       <section id="leave" className="rounded-card border bg-white p-5">
         <h2 className="mb-3 text-sm font-semibold text-[var(--heading)]">
