@@ -56,6 +56,8 @@ export async function upsertTimetablePeriodAction(_prevState: { error: string | 
     requirePermission(ctx.permissions, "substitution.timetable.manage");
     const teacherStaffIdRaw = String(formData.get("teacherStaffId") ?? "").trim();
     const subjectIdRaw = String(formData.get("subjectId") ?? "").trim();
+    const altTeacherRaw = String(formData.get("altTeacherStaffId") ?? "").trim();
+    const altSubjectRaw = String(formData.get("altSubjectId") ?? "").trim();
     await upsertTimetablePeriod(ctx.institutionId, ctx.session.authUserId, ctx.userId, {
       classId: String(formData.get("classId") ?? ""),
       sectionId: String(formData.get("sectionId") ?? ""),
@@ -63,6 +65,8 @@ export async function upsertTimetablePeriodAction(_prevState: { error: string | 
       periodNo: Number(formData.get("periodNo") ?? 0),
       subjectId: subjectIdRaw || null,
       teacherStaffId: teacherStaffIdRaw || null,
+      altSubjectId: altSubjectRaw || null,
+      altTeacherStaffId: altTeacherRaw || null,
     });
     revalidatePath("/substitution/timetable");
     return { error: null };

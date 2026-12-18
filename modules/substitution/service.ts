@@ -54,6 +54,25 @@ export interface TimetablePeriodRow {
   dayOfWeek: number; periodNo: number;
   subjectId: string | null; subjectName: string | null;
   teacherStaffId: string | null; teacherName: string | null;
+  /** A second group running in the same slot (e.g. boys in the IT lab while
+   *  girls have PE): its own subject and teacher. Null for an ordinary period. */
+  altSubjectId: string | null; altSubjectName: string | null;
+  altTeacherStaffId: string | null; altTeacherName: string | null;
+}
+
+/** One teacher's own timetable out of a list of periods: every slot they teach,
+ *  whether as the main teacher or the second group's. The row is turned around so
+ *  it reads from their side — their subject first, the other group (if any) second. */
+export function periodsForTeacher(rows: TimetablePeriodRow[], staffId: string): TimetablePeriodRow[] {
+  return rows
+    .filter((p) => p.teacherStaffId === staffId || p.altTeacherStaffId === staffId)
+    .map((p) => p.teacherStaffId === staffId ? p : ({
+      ...p,
+      subjectId: p.altSubjectId, subjectName: p.altSubjectName,
+      teacherStaffId: p.altTeacherStaffId, teacherName: p.altTeacherName,
+      altSubjectId: p.subjectId, altSubjectName: p.subjectName,
+      altTeacherStaffId: p.teacherStaffId, altTeacherName: p.teacherName,
+    }));
 }
 
 export async function listTimetable(
@@ -67,22 +86,29 @@ export async function listTimetable(
     if (opts?.classId) { params.push(opts.classId); conditions.push(`tp.class_id = $${params.length}`); }
     if (opts?.sectionId) { params.push(opts.sectionId); conditions.push(`tp.section_id = $${params.length}`); }
     if (opts?.dayOfWeek) { params.push(opts.dayOfWeek); conditions.push(`tp.day_of_week = $${params.length}`); }
-    if (opts?.teacherStaffId) { params.push(opts.teacherStaffId); conditions.push(`tp.teacher_staff_id = $${params.length}`); }
+    if (opts?.teacherStaffId) { params.push(opts.teacherStaffId); conditions.push(`(tp.teacher_staff_id = $${params.length} or tp.alt_teacher_staff_id = $${params.length})`); }
     const where = conditions.length > 0 ? `where ${conditions.join(" and ")}` : "";
     const { rows } = await scoped.query<{
       id: string; class_id: string; class_name: string; section_id: string; section_name: string;
       day_of_week: number; period_no: number; subject_id: string | null; subject_name: string | null;
       teacher_staff_id: string | null; teacher_name: string | null;
+      alt_subject_id: string | null; alt_subject_name: string | null;
+      alt_teacher_staff_id: string | null; alt_teacher_name: string | null;
     }>(
       `select tp.id, tp.class_id, c.name as class_name, tp.section_id, sec.name as section_name,
               tp.day_of_week, tp.period_no, tp.subject_id, sub.name as subject_name,
-              tp.teacher_staff_id, u.full_name as teacher_name
+              tp.teacher_staff_id, u.full_name as teacher_name,
+              tp.alt_subject_id, asub.name as alt_subject_name,
+              tp.alt_teacher_staff_id, au.full_name as alt_teacher_name
          from timetable_periods tp
          join classes c on c.id = tp.class_id
          join sections sec on sec.id = tp.section_id
          left join subjects sub on sub.id = tp.subject_id
          left join staff st on st.id = tp.teacher_staff_id
          left join users u on u.id = st.user_id
+         left join subjects asub on asub.id = tp.alt_subject_id
+         left join staff ast on ast.id = tp.alt_teacher_staff_id
+         left join users au on au.id = ast.user_id
          ${where}
         order by c.sort_order, sec.name, tp.day_of_week, tp.period_no`,
       params
@@ -91,6 +117,8 @@ export async function listTimetable(
       id: r.id, classId: r.class_id, className: r.class_name, sectionId: r.section_id, sectionName: r.section_name,
       dayOfWeek: r.day_of_week, periodNo: r.period_no, subjectId: r.subject_id, subjectName: r.subject_name,
       teacherStaffId: r.teacher_staff_id, teacherName: r.teacher_name,
+      altSubjectId: r.alt_subject_id, altSubjectName: r.alt_subject_name,
+      altTeacherStaffId: r.alt_teacher_staff_id, altTeacherName: r.alt_teacher_name,
     }));
   });
 }
@@ -102,6 +130,9 @@ const upsertPeriodSchema = z.object({
   periodNo: z.number().int().min(1).max(20),
   subjectId: z.string().uuid().nullable().optional(),
   teacherStaffId: z.string().uuid().nullable().optional(),
+  /** Second group in the same slot. Leave both out to keep whatever the slot already has. */
+  altSubjectId: z.string().uuid().nullable().optional(),
+  altTeacherStaffId: z.string().uuid().nullable().optional(),
 });
 
 export async function upsertTimetablePeriod(
@@ -112,12 +143,17 @@ export async function upsertTimetablePeriod(
   const data = upsertPeriodSchema.parse(input);
   const run = async (scoped: DbClient) => {
     const { rows } = await scoped.query<{ id: string }>(
-      `insert into timetable_periods (institution_id, class_id, section_id, day_of_week, period_no, subject_id, teacher_staff_id)
-       values ($1, $2, $3, $4, $5, $6, $7)
+      `insert into timetable_periods (institution_id, class_id, section_id, day_of_week, period_no, subject_id, teacher_staff_id, alt_subject_id, alt_teacher_staff_id)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9)
        on conflict (institution_id, class_id, section_id, day_of_week, period_no)
-       do update set subject_id = excluded.subject_id, teacher_staff_id = excluded.teacher_staff_id, updated_at = now()
+       do update set subject_id = excluded.subject_id, teacher_staff_id = excluded.teacher_staff_id,
+                     alt_subject_id = case when $10::boolean then excluded.alt_subject_id else timetable_periods.alt_subject_id end,
+                     alt_teacher_staff_id = case when $10::boolean then excluded.alt_teacher_staff_id else timetable_periods.alt_teacher_staff_id end,
+                     updated_at = now()
        returning id`,
-      [institutionId, data.classId, data.sectionId, data.dayOfWeek, data.periodNo, data.subjectId ?? null, data.teacherStaffId ?? null]
+      [institutionId, data.classId, data.sectionId, data.dayOfWeek, data.periodNo, data.subjectId ?? null, data.teacherStaffId ?? null,
+       data.altSubjectId ?? null, data.altTeacherStaffId ?? null,
+       data.altSubjectId !== undefined || data.altTeacherStaffId !== undefined]
     );
     await recordAudit(scoped, {
       institutionId, userId, action: "upsert", module: "substitution",
@@ -214,26 +250,30 @@ export async function generateSubstitutionSuggestions(
       period_no: number; subject_id: string | null; subject_name: string | null;
     }>(
       `select tp.class_id, c.name as class_name, tp.section_id, sec.name as section_name,
-              tp.period_no, tp.subject_id, sub.name as subject_name
+              tp.period_no,
+              case when tp.teacher_staff_id = $1 then tp.subject_id else tp.alt_subject_id end as subject_id,
+              sub.name as subject_name
          from timetable_periods tp
          join classes c on c.id = tp.class_id
          join sections sec on sec.id = tp.section_id
-         left join subjects sub on sub.id = tp.subject_id
-        where tp.teacher_staff_id = $1 and tp.day_of_week = $2
+         left join subjects sub on sub.id = case when tp.teacher_staff_id = $1 then tp.subject_id else tp.alt_subject_id end
+        where (tp.teacher_staff_id = $1 or tp.alt_teacher_staff_id = $1) and tp.day_of_week = $2
         order by tp.period_no`,
       [absentStaffId, dayOfWeek]
     );
     if (engaged.length === 0) return [];
 
-    const { rows: allSlots } = await scoped.query<{ period_no: number; teacher_staff_id: string | null }>(
-      `select period_no, teacher_staff_id from timetable_periods where day_of_week = $1`,
+    const { rows: allSlots } = await scoped.query<{ period_no: number; teacher_staff_id: string | null; alt_teacher_staff_id: string | null }>(
+      `select period_no, teacher_staff_id, alt_teacher_staff_id from timetable_periods where day_of_week = $1`,
       [dayOfWeek]
     );
     const busyByPeriod = new Map<number, Set<string>>();
     for (const r of allSlots) {
-      if (!r.teacher_staff_id) continue;
-      if (!busyByPeriod.has(r.period_no)) busyByPeriod.set(r.period_no, new Set());
-      busyByPeriod.get(r.period_no)!.add(r.teacher_staff_id);
+      for (const id of [r.teacher_staff_id, r.alt_teacher_staff_id]) {
+        if (!id) continue;
+        if (!busyByPeriod.has(r.period_no)) busyByPeriod.set(r.period_no, new Set());
+        busyByPeriod.get(r.period_no)!.add(id);
+      }
     }
 
     // Candidate pool: any active staff member who teaches at least one
@@ -243,7 +283,7 @@ export async function generateSubstitutionSuggestions(
       `select distinct s.id, u.full_name
          from staff s
          join users u on u.id = s.user_id
-         join timetable_periods tp on tp.teacher_staff_id = s.id
+         join timetable_periods tp on tp.teacher_staff_id = s.id or tp.alt_teacher_staff_id = s.id
         where s.employment_status = 'active'
         order by u.full_name`
     );
@@ -510,7 +550,7 @@ export async function listTeacherClasses(
          from classes c
          join sections sec on sec.class_id = c.id
         where exists (select 1 from timetable_periods tp
-                       where tp.class_id = c.id and tp.section_id = sec.id and tp.teacher_staff_id = $1)
+                       where tp.class_id = c.id and tp.section_id = sec.id and (tp.teacher_staff_id = $1 or tp.alt_teacher_staff_id = $1))
            or exists (select 1 from teacher_assignments ta
                        where ta.user_id = $2 and ta.class_id = c.id and (ta.section_id is null or ta.section_id = sec.id))
         order by c.sort_order, sec.name`,

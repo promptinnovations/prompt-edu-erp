@@ -60,6 +60,23 @@ export default function AddTimetablePeriodForm({
           {teachers.map((t) => <option key={t.id} value={t.id}>{t.full_name}</option>)}
         </select>
       </div>
+      <div className="sm:col-span-2 lg:col-span-6 -mb-1 text-xs text-zinc-500">
+        Shared period (optional) - when the class splits into two groups at once, such as IT lab and PE, put the second group here.
+      </div>
+      <div className="lg:col-span-2">
+        <label className="mb-1 block text-xs text-zinc-500">Second group - subject</label>
+        <select name="altSubjectId" defaultValue="" className="w-full rounded-full border px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[var(--brand)] focus:border-[var(--brand)]">
+          <option value="">—</option>
+          {subjects.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
+        </select>
+      </div>
+      <div className="lg:col-span-2">
+        <label className="mb-1 block text-xs text-zinc-500">Second group - teacher</label>
+        <select name="altTeacherStaffId" defaultValue="" className="w-full rounded-full border px-2 py-1.5 text-sm focus:outline-none focus:ring-1 focus:ring-[var(--brand)] focus:border-[var(--brand)]">
+          <option value="">—</option>
+          {teachers.map((t) => <option key={t.id} value={t.id}>{t.full_name}</option>)}
+        </select>
+      </div>
       <div className="sm:col-span-2 lg:col-span-6 flex items-center gap-3">
         <button type="submit" disabled={pending} className="rounded-full bg-[var(--brand)] px-3 py-1.5 text-sm text-white hover:bg-[var(--brand-hover)] disabled:opacity-50">
           {pending ? "Saving…" : "Save period"}

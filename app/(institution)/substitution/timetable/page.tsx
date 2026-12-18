@@ -84,8 +84,8 @@ export default async function TimetablePage() {
                         <tr key={p.id}>
                           <td className="py-1.5 pr-3">{DAY_NAMES[p.dayOfWeek]}</td>
                           <td className="py-1.5 pr-3">{p.periodNo}</td>
-                          <td className="py-1.5 pr-3">{p.subjectName ?? "—"}</td>
-                          <td className="py-1.5 pr-3">{p.teacherName ?? <span className="text-zinc-500">Free</span>}</td>
+                          <td className="py-1.5 pr-3">{p.subjectName ?? "—"}{p.altSubjectName ? <span className="text-zinc-500"> + {p.altSubjectName}</span> : null}</td>
+                          <td className="py-1.5 pr-3">{p.teacherName ?? <span className="text-zinc-500">Free</span>}{p.altTeacherName ? <span className="text-zinc-500"> + {p.altTeacherName}</span> : null}</td>
                           <td className="py-1.5 pr-3"><DeleteTimetablePeriodButton periodId={p.id} /></td>
                         </tr>
                       ))}

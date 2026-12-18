@@ -4,7 +4,7 @@ import { requireRequestContext } from "../../../services/request-context";
 import { requireModuleEnabledOrRedirect } from "../../../services/modules/module-service";
 import { can } from "../../../services/permissions/permission-service";
 import {
-  listTimetable, listSubstitutions, getMyStaffId, listTeacherClasses,
+  listTimetable, listSubstitutions, getMyStaffId, listTeacherClasses, periodsForTeacher,
   type SubstitutionRow, type TimetablePeriodRow,
 } from "../../../modules/substitution/service";
 import { todayIST, formatTimeIST, formatDateIST } from "../../../services/datetime/ist";
@@ -86,7 +86,10 @@ export default async function TimetablePage({ searchParams }: { searchParams: Pr
   if (viewAll) {
     const all = await listTimetable(institutionId, authUserId);
     const classes = [...new Map(all.map((p) => [`c:${p.classId}:${p.sectionId}`, `${p.className} ${p.sectionName}`])).entries()].map(([key, label]) => ({ key, label: `${label} — class` }));
-    teacherNames = new Map(all.filter((p) => p.teacherStaffId && p.teacherName).map((p) => [p.teacherStaffId!, p.teacherName!]));
+    teacherNames = new Map([
+      ...all.filter((p) => p.teacherStaffId && p.teacherName).map((p) => [p.teacherStaffId!, p.teacherName!] as const),
+      ...all.filter((p) => p.altTeacherStaffId && p.altTeacherName).map((p) => [p.altTeacherStaffId!, p.altTeacherName!] as const),
+    ]);
     const hasMine = !!myStaffId && teacherNames.has(myStaffId);
     options = [
       ...(hasMine ? [{ key: `t:${myStaffId}`, label: "My timetable" }] : []),
@@ -98,7 +101,7 @@ export default async function TimetablePage({ searchParams }: { searchParams: Pr
     navTeachers = [...teacherNames.entries()].filter(([id]) => id !== myStaffId).sort((x, y) => x[1].localeCompare(y[1])).map(([id, name]) => ({ key: `t:${id}`, label: name }));
     selected = options.some((o) => o.key === show) ? show! : hasMine ? `t:${myStaffId}` : options[0]?.key ?? "";
     [kind, a, b] = selected.split(":") as ["t" | "c", string, string];
-    rows = kind === "t" ? all.filter((p) => p.teacherStaffId === a) : all.filter((p) => p.classId === a && p.sectionId === b);
+    rows = kind === "t" ? periodsForTeacher(all, a) : all.filter((p) => p.classId === a && p.sectionId === b);
     titleName = kind === "t" ? (a === myStaffId ? "My timetable" : teacherNames.get(a) ?? "") : classes.find((c) => c.key === selected)?.label.replace(" — class", "") ?? "";
   } else {
     const myClasses = await listTeacherClasses(institutionId, authUserId, ctx.userId, myStaffId);
@@ -109,7 +112,7 @@ export default async function TimetablePage({ searchParams }: { searchParams: Pr
     selected = options.some((o) => o.key === show) ? show! : `t:${myStaffId}`;
     [kind, a, b] = selected.split(":") as ["t" | "c", string, string];
     rows = kind === "t"
-      ? await listTimetable(institutionId, authUserId, { teacherStaffId: myStaffId! })
+      ? periodsForTeacher(await listTimetable(institutionId, authUserId, { teacherStaffId: myStaffId! }), myStaffId!)
       : await listTimetable(institutionId, authUserId, { classId: a, sectionId: b });
     titleName = kind === "t" ? "My timetable" : myClasses.find((c) => `c:${c.classId}:${c.sectionId}` === selected)?.label ?? "";
   }
@@ -237,7 +240,7 @@ export default async function TimetablePage({ searchParams }: { searchParams: Pr
       ) : (
         <Panel
           title={titleName}
-          subtitle={kind === "t" ? `${rows.length} periods a week` : `${new Set(rows.map((r) => r.teacherStaffId).filter(Boolean)).size} teachers`}
+          subtitle={kind === "t" ? `${rows.length} periods a week` : `${new Set(rows.flatMap((r) => [r.teacherStaffId, r.altTeacherStaffId]).filter(Boolean)).size} teachers`}
           color={decorColor(1)}
           action={
             <div className="no-print flex flex-wrap items-center gap-2">

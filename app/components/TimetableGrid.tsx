@@ -70,10 +70,14 @@ export default function TimetableGrid({ periods, show, today, overlay }: {
                 if (!p) return <td key={i} className="rounded-lg border border-dashed border-[var(--border-subtle)]" />;
                 const c = colourOf(p.subjectName);
                 const other = show === "teacher" ? p.teacherName : `${p.className} ${p.sectionName}`;
+                // A shared period: the other group's subject (and teacher, on a class view).
+                const hasAlt = !!(p.altSubjectName || p.altTeacherName);
+                const altLine = hasAlt ? `${p.altSubjectName ?? "—"}${show === "teacher" && p.altTeacherName ? ` · ${p.altTeacherName}` : ""}` : null;
                 return (
                   <td key={i} className="rounded-lg px-2 py-1.5 align-top" style={{ backgroundColor: tint(c, 0.12), borderLeft: `3px solid ${c}` }}>
                     <div className="truncate text-xs font-semibold text-[var(--foreground)]" title={p.subjectName ?? ""}>{p.subjectName ?? "—"}</div>
                     {other ? <div className="truncate text-[11px] text-zinc-600" title={other}>{other}</div> : null}
+                    {altLine ? <div className="mt-0.5 truncate border-t border-dashed border-[var(--border-subtle)] pt-0.5 text-[11px] text-zinc-600" title={`Shared with ${altLine}`}>+ {altLine}</div> : null}
                   </td>
                 );
               })}
